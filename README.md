@@ -2,7 +2,23 @@
 
 IL2CPP auto-dumper and SDK generator. Pure Rust, no external crates, no .NET
 runtime. Works with a `global-metadata.dat` (v27-31) + `GameAssembly.dll`
-(PE32+ / x64) pair, e.g. the Muv Luv Girls Garden X build (Unity 6000).
+(PE32+ / x64) pair.
+
+## Target game
+
+This tool is built for one specific title: **Muv Luv Girls Garden X**, the
+`muv_luv_girlsgardenx_cl` Unity client (Unity 6000.0.59f2 / IL2CPP,
+`global-metadata.dat` version 31, x64). `auto`/`watch` find that install (standard
+`muv_luv_girlsgardenx_cl_Data\il2cpp_data\Metadata\global-metadata.dat` plus
+`GameAssembly.dll`), verify the two files are from the same build, and dump.
+
+The engine is generic IL2CPP, so the same pipeline works for any metadata
+v27-31 + PE32+ (x64) game, but it is only validated end-to-end against this one
+(installed build 2026-11-26 and the newer 2026-12-02 build).
+
+> Independent interoperability / reverse-engineering tool. Not affiliated with or
+> endorsed by the game's developer or publisher. It ships no game assets - only
+> the dumper and the generated SDK metadata for the machine it is run on.
 
 ## Quick start
 
