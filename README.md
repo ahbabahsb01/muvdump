@@ -5,9 +5,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ahbabahsb01-bot/muvdump/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/ahbabahsb01-bot/muvdump"></a>
-  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/ahbabahsb01-bot/muvdump"></a>
-  <a href="https://github.com/ahbabahsb01-bot/muvdump/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/ahbabahsb01-bot/muvdump/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/ahbabahsb01/muvdump/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/ahbabahsb01/muvdump"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/ahbabahsb01/muvdump"></a>
+  <a href="https://github.com/ahbabahsb01/muvdump/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/ahbabahsb01/muvdump/actions/workflows/ci.yml/badge.svg"></a>
 </p>
 
 **Find the game files. Check compatibility. Generate an SDK. No game-version selection.**
@@ -19,7 +19,7 @@ releases. The core executable is pure Rust with no external crates or .NET runti
 
 ## Download And Run
 
-1. Download **[muvdump.exe](https://github.com/ahbabahsb01-bot/muvdump/releases/latest/download/muvdump.exe)** from the [latest release](https://github.com/ahbabahsb01-bot/muvdump/releases/latest). Rust is not needed.
+1. Download **[muvdump.exe](https://github.com/ahbabahsb01/muvdump/releases/latest/download/muvdump.exe)** from the [latest release](https://github.com/ahbabahsb01/muvdump/releases/latest). Rust is not needed.
 2. Double-click it and choose **1: Dump + build SDK**. The window stays in the menu after success or failure.
 3. If several file pairs are found, choose one. If nothing is found, paste the game folder, not the launcher folder.
 
