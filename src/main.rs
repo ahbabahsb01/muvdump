@@ -28,6 +28,7 @@ USAGE:
   muvdump re      [options]            write RE export (script.json, ida.py, ghidra.py, il2cpp.h)
   muvdump find    <addr>               reverse-lookup a method by RVA/VA
   muvdump verify  [options]            check the DLL+metadata pair (exit 0/1, --json)
+  muvdump locate  [options]            find game installs and pick one (saved to config)
   muvdump hooks   [--only A,B] [options]  Harmony-ready method RVA list
   muvdump dummydll [--compile]            C# reference project (optionally build with dotnet)
   muvdump schema-diff <old.json> <new.json>   offline diff of two schema.json
@@ -51,8 +52,9 @@ OPTIONS:
   --compile        dummydll: build the C# project with dotnet
   --no-reg         metadata only (skip binary, no offsets/RVAs)
   --no-color       disable colored output
+  --pause          wait for Enter before exiting (keeps a double-click window open)
 
-With no arguments, 'auto' runs against the current folder.
+Running with no arguments opens an interactive menu.
 "#;
 
 const DEFAULT_ONLY: &[&str] = &[
@@ -137,6 +139,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--once" => o.once = true,
             "--latest-only" => o.latest_only = true,
             "--compile" => o.compile = true,
+            "--pause" | "--no-pause" => {}
             "--full" => o.full = true,
             "--json" => o.json = true,
             "--only" => {
@@ -167,6 +170,20 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     ui::init_color(args.iter().any(|a| a == "--no-color"));
+
+    // No arguments (e.g. double-click): show an interactive menu.
+    if args.is_empty() {
+        let code = match run_menu() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("\n{} {}", ui::red("error:"), e);
+                ExitCode::FAILURE
+            }
+        };
+        maybe_pause(&args);
+        return code;
+    }
+
     let opts = match parse(&args) {
         Ok(o) => o,
         Err(e) => {
@@ -185,15 +202,99 @@ fn main() -> ExitCode {
         "diff" => run_diff(opts),
         "verify" => run_verify(opts),
         "schema-diff" => run_schema_diff(opts),
+        "locate" => run_locate(opts),
         _ => run_once(opts),
     };
-    match result {
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("\n{} {}", ui::red("error:"), e);
             ExitCode::FAILURE
         }
+    };
+    maybe_pause(&args);
+    code
+}
+
+fn read_line() -> Option<String> {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    match std::io::stdin().read_line(&mut s) {
+        Ok(0) => None,
+        Ok(_) => Some(s.trim().to_string()),
+        Err(_) => None,
     }
+}
+
+fn maybe_pause(args: &[String]) {
+    let forced = args.iter().any(|a| a == "--pause");
+    let suppressed = args.iter().any(|a| a == "--no-pause")
+        || std::env::var_os("MUVD_NO_PAUSE").is_some();
+    if !forced || suppressed {
+        return;
+    }
+    print!("\n{}", ui::dim("Press Enter to exit..."));
+    let _ = read_line();
+}
+
+fn menu_opts(cmd: &str) -> Opts {
+    Opts {
+        cmd: cmd.to_string(),
+        out: PathBuf::from("out"),
+        interval: 5,
+        ..Default::default()
+    }
+}
+
+fn run_menu() -> Result<(), String> {
+    ui::banner("muvdump - IL2CPP auto-dumper / SDK generator");
+    loop {
+        println!();
+        println!("  {}", ui::bold("menu"));
+        println!("   1) Dump + build SDK (auto)");
+        println!("   2) Watch for game updates");
+        println!("   3) Search a type / field / method");
+        println!("   4) Find a method by address");
+        println!("   5) Locate / set game folder");
+        println!("   6) Info (metadata summary)");
+        println!("   0) Exit");
+        print!("  {} ", ui::cyan(">"));
+        let Some(choice) = read_line() else { break };
+        match choice.as_str() {
+            "1" => {
+                let _ = run_once(menu_opts("auto"));
+            }
+            "2" => {
+                let _ = run_watch(menu_opts("watch"));
+            }
+            "3" => {
+                print!("  query: ");
+                if let Some(q) = read_line() {
+                    let mut o = menu_opts("search");
+                    o.query = vec![q];
+                    let _ = run_once(o);
+                }
+            }
+            "4" => {
+                print!("  address (hex/dec): ");
+                if let Some(q) = read_line() {
+                    let mut o = menu_opts("find");
+                    o.query = vec![q];
+                    let _ = run_once(o);
+                }
+            }
+            "5" => {
+                let _ = run_locate(menu_opts("locate"));
+            }
+            "6" => {
+                let _ = run_once(menu_opts("info"));
+            }
+            "0" | "" | "q" | "exit" => break,
+            other => println!("  {} unknown choice '{other}'", ui::dim("?")),
+        }
+    }
+    Ok(())
 }
 
 fn resolve_paths(opts: &Opts) -> Result<locate::Paths, String> {
@@ -712,6 +813,44 @@ fn run_schema_diff(opts: Opts) -> Result<(), String> {
     let nj = muvdump::json::parse(&new_json)?;
     let text = diff::schema_diff(&oj, &nj, &opts.only);
     print!("{text}");
+    Ok(())
+}
+
+fn run_locate(_opts: Opts) -> Result<(), String> {
+    ui::banner("muvdump - locate game");
+    ui::step("scanning for game installs");
+    let cands = locate::candidates();
+    if cands.is_empty() {
+        ui::warn("nothing found automatically");
+    } else {
+        ui::ok(format!("{} install(s) found", cands.len()));
+        for (i, c) in cands.iter().enumerate().take(20) {
+            println!("   {:2}) {}", i + 1, c.root.display());
+        }
+    }
+    print!("\n  number, or folder path (blank to cancel): ");
+    let Some(input) = read_line() else {
+        return Ok(());
+    };
+    if input.is_empty() {
+        return Ok(());
+    }
+    let chosen: Option<PathBuf> = match input.parse::<usize>() {
+        Ok(n) if (1..=cands.len()).contains(&n) => Some(cands[n - 1].root.clone()),
+        Ok(_) => {
+            ui::warn("out of range");
+            None
+        }
+        Err(_) => Some(PathBuf::from(&input)),
+    };
+    if let Some(root) = chosen {
+        if let Some(p) = locate::resolve(&root) {
+            config::save_last_game(&p.root)?;
+            ui::ok(format!("saved game folder: {}", p.root.display()));
+        } else {
+            ui::fail("no global-metadata.dat + GameAssembly.dll found there");
+        }
+    }
     Ok(())
 }
 

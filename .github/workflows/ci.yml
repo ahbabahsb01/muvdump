@@ -11,6 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install MinGW (windres for the exe icon)
+        run: choco install mingw -y --no-progress
       - name: Build
         run: cargo build --release --locked
       - name: Test

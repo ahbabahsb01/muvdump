@@ -51,6 +51,7 @@ folder is remembered in `%APPDATA%\muvdump\config.json`.
 | `dump` | only `dump.cs` |
 | `search <query>` | find a type / field / method with offset or RVA |
 | `info` | metadata summary |
+| `locate` | scan for game installs (incl. Steam libraries) and pick one (saved) |
 | `strings` | write `stringliterals.json` |
 | `addresses` | write `addresses.json` + `addresses.h` (`Type::Method -> RVA/VA`) |
 | `cs` | write C# stub SDK (`out/cs/<Image>.cs`) |
@@ -66,8 +67,29 @@ folder is remembered in `%APPDATA%\muvdump\config.json`.
 
 Options: `--game`, `--meta`, `--asm`, `--out`, `--full`, `--only <A,B>`,
 `--json`, `--old`, `--new`, `--interval <sec>` (watch), `--once` (watch single
-pass), `--latest-only` (watch overwrite), `--compile` (dummydll),
+pass), `--latest-only` (watch overwrite), `--compile` (dummydll), `--pause`,
 `--no-reg`, `--no-color`.
+
+## Easy launch
+
+Double-click `muvdump.exe` (or run it with no arguments) and it opens an
+interactive menu instead of closing instantly:
+
+```
+  menu
+   1) Dump + build SDK (auto)
+   2) Watch for game updates
+   3) Search a type / field / method
+   4) Find a method by address
+   5) Locate / set game folder
+   6) Info (metadata summary)
+   0) Exit
+```
+
+Game folders are found automatically: current/driver folders, remembered path
+(`%APPDATA%\muvdump\config.json`), and **Steam libraries** (registry +
+`libraryfolders.vdf`). If several are found, `locate` lists them and lets you
+pick one. The exe carries an icon and Windows version info.
 
 ## Auto-update / watch
 

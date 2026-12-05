@@ -162,8 +162,79 @@ fn candidate_roots() -> Vec<PathBuf> {
             roots.push(home.join(sub));
         }
     }
+    roots.extend(steam_common_roots());
     roots
 }
+
+/// `<steam>\steamapps\common` for every Steam library, from the registry and
+/// `libraryfolders.vdf`.
+fn steam_common_roots() -> Vec<PathBuf> {
+    let mut libs: Vec<PathBuf> = Vec::new();
+    let mut steam_root: Option<PathBuf> = None;
+    // Steam install path from the registry (no winapi: use `reg query`).
+    if let Ok(o) = std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
+        .output()
+    {
+        let s = String::from_utf8_lossy(&o.stdout);
+        if let Some(rest) = s.split("REG_SZ").nth(1) {
+            let p = rest.trim();
+            if !p.is_empty() {
+                steam_root = Some(PathBuf::from(p));
+            }
+        }
+    }
+    if let Some(root) = &steam_root {
+        libs.push(root.clone());
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            for line in text.lines() {
+                if !line.contains("\"path\"") {
+                    continue;
+                }
+                // "path"  "D:\\SteamLibrary": value is the 3rd quoted segment
+                let parts: Vec<&str> = line.split('"').collect();
+                if parts.len() >= 4 {
+                    let p = parts[3].replace("\\\\", "\\");
+                    if !p.is_empty() {
+                        libs.push(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+    }
+    libs.into_iter()
+        .map(|l| l.join("steamapps").join("common"))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Every distinct game folder that resolves (explicit + auto scan), deduped.
+pub fn candidates() -> Vec<Paths> {
+    let mut out: Vec<Paths> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for root in candidate_roots() {
+        if let Some(p) = resolve(&root) {
+            if seen.insert(p.root.clone()) {
+                out.push(p);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for e in entries.flatten() {
+                let sub = e.path();
+                if sub.is_dir() {
+                    if let Some(p) = resolve(&sub) {
+                        if seen.insert(p.root.clone()) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 
 /// Auto-scan known locations for a metadata + binary pair.
 pub fn locate() -> Option<Paths> {
