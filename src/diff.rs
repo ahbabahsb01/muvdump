@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use crate::export::matches_only;
+use crate::json::Json;
 use crate::metadata::Metadata;
 use crate::types::TypeRegistry;
 
@@ -103,18 +105,19 @@ pub fn diff(
     meta_b: &Metadata,
     reg_b: &TypeRegistry,
     label_b: &str,
+    only: &[String],
 ) -> DiffReport {
     let map_a = type_index_map(meta_a);
     let map_b = type_index_map(meta_b);
 
     let mut types_added: Vec<String> = map_b
         .keys()
-        .filter(|k| !map_a.contains_key(*k))
+        .filter(|k| !map_a.contains_key(*k) && matches_only(k, only))
         .cloned()
         .collect();
     let mut types_removed: Vec<String> = map_a
         .keys()
-        .filter(|k| !map_b.contains_key(*k))
+        .filter(|k| !map_b.contains_key(*k) && matches_only(k, only))
         .cloned()
         .collect();
     types_added.sort();
@@ -136,6 +139,9 @@ pub fn diff(
         let Some(&ti_a) = map_a.get(name) else {
             continue;
         };
+        if !matches_only(name, only) {
+            continue;
+        }
         let fa = field_offsets(meta_a, reg_a, ti_a);
         let fb = field_offsets(meta_b, reg_b, ti_b);
         for (field, off_b) in &fb {
@@ -291,4 +297,144 @@ impl DiffReport {
         }
         s
     }
+}
+
+
+// ---------------------------------------------------- offline schema diff ----
+
+struct SchemaType {
+    fields: HashMap<String, u32>,
+    methods: HashMap<String, u32>,
+}
+
+fn schema_index(root: &Json) -> HashMap<String, SchemaType> {
+    let mut out = HashMap::new();
+    let Some(classes) = root.get("classes").and_then(|c| c.as_arr()) else {
+        return out;
+    };
+    for c in classes {
+        let Some(name) = c.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let mut fields = HashMap::new();
+        if let Some(fs) = c.get("fields").and_then(|f| f.as_arr()) {
+            for f in fs {
+                if let (Some(fname), Some(off)) = (
+                    f.get("name").and_then(|n| n.as_str()),
+                    f.get("offset").and_then(|o| o.as_i64()),
+                ) {
+                    fields.insert(fname.to_string(), off as u32);
+                }
+            }
+        }
+        let mut methods = HashMap::new();
+        if let Some(ms) = c.get("methods").and_then(|m| m.as_arr()) {
+            for m in ms {
+                if let (Some(mname), Some(rva)) = (
+                    m.get("name").and_then(|n| n.as_str()),
+                    m.get("rva").and_then(|r| r.as_i64()),
+                ) {
+                    let nparams = m
+                        .get("params")
+                        .and_then(|p| p.as_arr())
+                        .map(|p| p.len())
+                        .unwrap_or(0);
+                    methods.insert(format!("{mname}/{nparams}"), rva as u32);
+                }
+            }
+        }
+        out.insert(name.to_string(), SchemaType { fields, methods });
+    }
+    out
+}
+
+/// Compare two `schema.json` files without the binaries.
+pub fn schema_diff(old: &Json, new: &Json, only: &[String]) -> String {
+    use std::fmt::Write;
+    let a = schema_index(old);
+    let b = schema_index(new);
+    let mut added: Vec<String> = b
+        .keys()
+        .filter(|k| !a.contains_key(*k) && matches_only(k, only))
+        .cloned()
+        .collect();
+    let mut removed: Vec<String> = a
+        .keys()
+        .filter(|k| !b.contains_key(*k) && matches_only(k, only))
+        .cloned()
+        .collect();
+    added.sort();
+    removed.sort();
+    let real_added: Vec<String> = added.iter().filter(|n| !is_generated(n)).cloned().collect();
+    let real_removed: Vec<String> = removed.iter().filter(|n| !is_generated(n)).cloned().collect();
+
+    let mut field_changes: Vec<(String, String, u32, u32)> = Vec::new();
+    let mut rva_changes = 0usize;
+    let mut rva_samples: Vec<String> = Vec::new();
+    for (name, tb) in &b {
+        let Some(ta) = a.get(name) else {
+            continue;
+        };
+        if !matches_only(name, only) {
+            continue;
+        }
+        for (f, ob) in &tb.fields {
+            if let Some(oa) = ta.fields.get(f) {
+                if oa != ob {
+                    field_changes.push((name.clone(), f.clone(), *oa, *ob));
+                }
+            }
+        }
+        for (sig, rb) in &tb.methods {
+            if let Some(ra) = ta.methods.get(sig) {
+                if ra != rb {
+                    rva_changes += 1;
+                    if rva_samples.len() < 40 {
+                        rva_samples.push(format!("{name}.{sig}: 0x{ra:X} -> 0x{rb:X}"));
+                    }
+                }
+            }
+        }
+    }
+    field_changes.sort();
+
+    let mut s = String::new();
+    let _ = writeln!(s, "schema diff (offline, no binaries)");
+    let _ = writeln!(
+        s,
+        "types: {} -> {}   real +{} / -{}   (generated +{} / -{})",
+        a.len(),
+        b.len(),
+        real_added.len(),
+        real_removed.len(),
+        added.len() - real_added.len(),
+        removed.len() - real_removed.len()
+    );
+    let _ = writeln!(s, "field offsets changed: {}", field_changes.len());
+    let _ = writeln!(s, "method RVAs changed: {rva_changes}");
+    if !real_added.is_empty() {
+        let _ = writeln!(s, "\n[+] real types added:");
+        for t in real_added.iter().take(100) {
+            let _ = writeln!(s, "    + {t}");
+        }
+    }
+    if !real_removed.is_empty() {
+        let _ = writeln!(s, "\n[-] real types removed:");
+        for t in real_removed.iter().take(100) {
+            let _ = writeln!(s, "    - {t}");
+        }
+    }
+    if !field_changes.is_empty() {
+        let _ = writeln!(s, "\n[~] field offsets changed:");
+        for (ty, f, oa, ob) in field_changes.iter().take(100) {
+            let _ = writeln!(s, "    {ty}.{f}: 0x{oa:X} -> 0x{ob:X}");
+        }
+    }
+    if !rva_samples.is_empty() {
+        let _ = writeln!(s, "\n[~] method RVA shifts (showing {} of {rva_changes}):", rva_samples.len());
+        for m in rva_samples.iter().take(40) {
+            let _ = writeln!(s, "    {m}");
+        }
+    }
+    s
 }

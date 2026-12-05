@@ -44,14 +44,18 @@ folder is remembered in `%APPDATA%\muvdump\config.json`.
 | `strings` | write `stringliterals.json` |
 | `addresses` | write `addresses.json` + `addresses.h` (`Type::Method -> RVA/VA`) |
 | `cs` | write C# stub SDK (`out/cs/<Image>.cs`) |
-| `re` | write RE export (`script.json`, `ida.py`, `ghidra.py`, `il2cpp.h`) |
+| `re` | write RE export (`script.json`, `ida.py`, `ghidra.py`, `ghidra_struct.py`, `il2cpp.h`) |
 | `find <addr>` | reverse-lookup a method by RVA/VA |
+| `verify` | check the DLL+metadata pair; exit 0/1, `--json` |
+| `hooks [--only A,B]` | Harmony-ready method RVA list (`hooks.cs`/`hooks.h`/`hooks.json`) |
+| `schema-diff <old> <new>` | offline diff of two `schema.json` (no binaries) |
 | `watch` | poll the game files; regenerate the SDK automatically when the game updates |
 | `diff --old <DIR> --new <DIR>` | compare two game builds |
 | `--version` | print the tool version |
 
-Options: `--game`, `--meta`, `--asm`, `--out`, `--full`, `--old`, `--new`,
-`--interval <sec>` (watch), `--once` (watch single pass), `--no-reg`, `--no-color`.
+Options: `--game`, `--meta`, `--asm`, `--out`, `--full`, `--only <A,B>`,
+`--json`, `--old`, `--new`, `--interval <sec>` (watch), `--once` (watch single
+pass), `--no-reg`, `--no-color`.
 
 ## Auto-update / watch
 
@@ -88,6 +92,22 @@ method RVAs changed: 182221   methods +70 / -72
     ...
 ```
 
+## Verify, watchlist, hooks
+
+```powershell
+.\.muvdump\run.ps1 verify --game D:\muv-luv        # exit 0 if the pair matches, 1 if not
+.\.muvdump\run.ps1 verify --json                   # machine-readable, for CI
+
+# diff/watch restricted to the types you care about
+.\.muvdump\run.ps1 diff --old D:\muv-luv --new D:\MuvLuvDamagePlugin --only StatusView,PawnView
+.\.muvdump\run.ps1 hooks --only StatusView,PawnView   # or just `hooks` for the built-in watchlist
+```
+
+`hooks` writes `hooks/hooks.cs`, `hooks/hooks.h` and `hooks/hooks.json` with
+`Type::Method -> RVA` for Harmony/Detours. `--only` matches a type's full name,
+short name or `.Suffix`, case-insensitively. `schema-diff <old> <new>` compares
+two saved `schema.json` files with no binaries present.
+
 ## Extra exports
 
 | Command | Output |
@@ -95,7 +115,7 @@ method RVAs changed: 182221   methods +70 / -72
 | `strings` | `stringliterals.json` (every string literal). |
 | `addresses` | `addresses.json` + `addresses.h` (`Type::Method -> RVA/VA`, for hooking). |
 | `cs` | `cs/<Image>.cs` C# reference stubs (namespaces, classes, fields, properties, methods). |
-| `re` | `re/script.json` (method VA -> name), `re/ida.py`, `re/ghidra.py`, `re/il2cpp.h` (struct layouts). |
+| `re` | `re/script.json` (method VA -> name + field offsets), `re/ida.py`, `re/ghidra.py`, `re/ghidra_struct.py`, `re/il2cpp.h` (struct layouts). |
 | `find <addr>` | lists the method(s) at an RVA/VA. |
 
 `muvdump sdk --full` writes all of the above next to the standard SDK files.
@@ -117,6 +137,12 @@ as-is).
 Offsets are for the **backing fields** IL2CPP stores (`<CurrentHp>k__BackingField`
 = `0x10`); the property name is `CurrentHp`. Type identifiers are disambiguated
 by namespace + declaring chain, so the offsets files always compile.
+
+## CI / release
+
+`.github/workflows/ci.yml` builds and tests on every push/PR.
+`.github/workflows/release.yml` builds the exe and attaches it to the GitHub
+Release on every `v*` tag push.
 
 ## How it works
 

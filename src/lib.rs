@@ -3,6 +3,7 @@ pub mod config;
 pub mod diff;
 pub mod export;
 pub mod hash;
+pub mod json;
 pub mod locate;
 pub mod metadata;
 pub mod output;

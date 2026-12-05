@@ -27,6 +27,9 @@ USAGE:
   muvdump cs      [options]            write C# stub SDK (out/cs/<Image>.cs)
   muvdump re      [options]            write RE export (script.json, ida.py, ghidra.py, il2cpp.h)
   muvdump find    <addr>               reverse-lookup a method by RVA/VA
+  muvdump verify  [options]            check the DLL+metadata pair (exit 0/1, --json)
+  muvdump hooks   [--only A,B] [options]  Harmony-ready method RVA list
+  muvdump schema-diff <old.json> <new.json>   offline diff of two schema.json
   muvdump watch   [options]            watch the game files; auto-regenerate on change
   muvdump diff    --old <DIR> --new <DIR>   compare two game builds
   muvdump --version
@@ -37,6 +40,8 @@ OPTIONS:
   --asm  <FILE>    explicit GameAssembly.dll
   --out  <DIR>     output folder (default: out)
   --full           sdk/auto: also write strings, addresses, C# stubs and RE export
+  --only <A,B>     diff/hooks: restrict to types whose name contains any of A,B
+  --json           verify/diff/info: emit JSON
   --old <DIR>      diff: old game folder
   --new <DIR>      diff: new game folder
   --interval <SEC> watch: poll interval in seconds (default 5)
@@ -46,6 +51,15 @@ OPTIONS:
 
 With no arguments, 'auto' runs against the current folder.
 "#;
+
+const DEFAULT_ONLY: &[&str] = &[
+    "StatusView",
+    "PawnView",
+    "PawnReceivedDamageEvent",
+    "Teams",
+    "DamageFlags",
+    "DamageTypes",
+];
 
 #[derive(Default)]
 struct Opts {
@@ -59,6 +73,8 @@ struct Opts {
     interval: u64,
     once: bool,
     full: bool,
+    json: bool,
+    only: Vec<String>,
     no_reg: bool,
     query: Vec<String>,
 }
@@ -115,6 +131,17 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--once" => o.once = true,
             "--full" => o.full = true,
+            "--json" => o.json = true,
+            "--only" => {
+                i += 1;
+                let v = args.get(i).ok_or("--only needs a value")?;
+                for part in v.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        o.only.push(p.to_string());
+                    }
+                }
+            }
             "--no-reg" => o.no_reg = true,
             "--no-color" => {}
             "-V" | "--version" => {
@@ -149,6 +176,8 @@ fn main() -> ExitCode {
     let result = match opts.cmd.as_str() {
         "watch" => run_watch(opts),
         "diff" => run_diff(opts),
+        "verify" => run_verify(opts),
+        "schema-diff" => run_schema_diff(opts),
         _ => run_once(opts),
     };
     match result {
@@ -197,6 +226,21 @@ fn run_once(opts: Opts) -> Result<(), String> {
 
     match opts.cmd.as_str() {
         "info" => {
+            if opts.json {
+                println!(
+                    "{{\"metadataVersion\":{},\"images\":{},\"typeDefinitions\":{},\"methods\":{},\"fields\":{},\"parameters\":{},\"properties\":{},\"events\":{},\"stringLiterals\":{}}}",
+                    meta.version,
+                    meta.image_defs.len(),
+                    meta.type_defs.len(),
+                    meta.method_defs.len(),
+                    meta.field_defs.len(),
+                    meta.parameter_defs.len(),
+                    meta.property_defs.len(),
+                    meta.event_defs.len(),
+                    meta.string_literals.len()
+                );
+                return Ok(());
+            }
             println!();
             summary(&meta)?;
             return Ok(());
@@ -210,7 +254,7 @@ fn run_once(opts: Opts) -> Result<(), String> {
             let registry = TypeRegistry::build(&meta, regs.as_ref());
             return search(&meta, &registry, &opts.query.join(" "));
         }
-        "dump" | "sdk" | "auto" | "strings" | "addresses" | "cs" | "re" | "find" => {}
+        "dump" | "sdk" | "auto" | "strings" | "addresses" | "cs" | "re" | "find" | "hooks" => {}
         other => return Err(format!("unknown command '{other}'")),
     }
 
@@ -313,6 +357,25 @@ fn run_once(opts: Opts) -> Result<(), String> {
             let (files, bytes) = muvdump::export::write_cs_stubs(&meta, &registry, &dir)?;
             ui::ok(format!("{files} files, {bytes} bytes -> {}", dir.display()));
         }
+        "hooks" => {
+            let regs = regs_holder.as_ref().ok_or("hooks needs the binary (not --no-reg)")?;
+            let only = if opts.only.is_empty() {
+                DEFAULT_ONLY.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+            } else {
+                opts.only.clone()
+            };
+            let dir = opts.out.join("hooks");
+            ui::step("writing hook targets");
+            let (count, cs, h, js) = muvdump::export::write_hooks(&meta, regs, &only, &dir)?;
+            ui::ok(format!(
+                "{count} methods (only: {}) -> {}",
+                only.join(", "),
+                dir.display()
+            ));
+            ui::kv("hooks.cs", &format!("{cs} B"));
+            ui::kv("hooks.h", &format!("{h} B"));
+            ui::kv("hooks.json", &format!("{js} B"));
+        }
         "re" => {
             let regs = regs_holder.as_ref().ok_or("re needs the binary (not --no-reg)")?;
             let dir = opts.out.join("re");
@@ -367,11 +430,13 @@ fn re_export(
 ) -> Result<(u64, u64, u64, u64), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let script = dir.join("script.json");
-    let s = muvdump::export::write_script_json(meta, regs, &script)?;
+    let s = muvdump::export::write_script_json(meta, registry, regs, &script)?;
     let ida = dir.join("ida.py");
     muvdump::export::write_ida_py(&ida)?;
     let ghidra = dir.join("ghidra.py");
     muvdump::export::write_ghidra_py(&ghidra)?;
+    let gstruct = dir.join("ghidra_struct.py");
+    muvdump::export::write_ghidra_struct_py(&gstruct)?;
     let h = dir.join("il2cpp.h");
     let hb = muvdump::export::write_il2cpp_h(meta, registry, &h)?;
     Ok((s, file_len(&ida), file_len(&ghidra), hb))
@@ -497,9 +562,26 @@ fn run_diff(opts: Opts) -> Result<(), String> {
         &meta_b,
         &reg_b,
         &build_b.build_id,
+        &opts.only,
     );
     let text = report.render(100);
-    print!("\n{text}");
+    if opts.json {
+        println!(
+            "{{\"old\":\"{}\",\"new\":\"{}\",\"types\":{{\"old\":{},\"new\":{},\"realAdded\":{},\"realRemoved\":{},\"generatedAdded\":{},\"generatedRemoved\":{}}},\"fieldOffsetsChanged\":{},\"methodRvasChanged\":{}}}",
+            build_a.build_id,
+            build_b.build_id,
+            report.types_old,
+            report.types_new,
+            report.real_added.len(),
+            report.real_removed.len(),
+            report.generated_added,
+            report.generated_removed,
+            report.field_changes.len(),
+            report.method_rva_changes
+        );
+    } else {
+        print!("\n{text}");
+    }
 
     std::fs::create_dir_all(&opts.out).map_err(|e| format!("create out dir: {e}"))?;
     let path = opts
@@ -507,5 +589,82 @@ fn run_diff(opts: Opts) -> Result<(), String> {
         .join(format!("diff-{}_{}.txt", build_a.build_id, build_b.build_id));
     std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
     ui::ok(format!("report: {}", path.display()));
+    Ok(())
+}
+
+fn run_verify(opts: Opts) -> Result<(), String> {
+    let paths = resolve_paths(&opts)?;
+    let meta = Metadata::load(&paths.meta)?;
+    let pe = PeImage::load(&paths.asm)?;
+    let counts = probe_metadata_counts(&pe);
+    let code = probe_code_registration(&pe);
+    let meta_types = meta.type_defs.len() as u64;
+    let dll_types = counts.map(|c| c.type_definitions);
+    let modules = code.map(|c| c.1);
+    let match_ = dll_types == Some(meta_types)
+        && modules.map(|m| m == meta.image_defs.len()).unwrap_or(false);
+    let pe_ts = buildinfo::read_pe_timestamp(&paths.asm);
+
+    if opts.json {
+        println!(
+            "{{\"match\":{},\"metadataVersion\":{},\"metadataTypeDefinitions\":{},\"binaryTypeDefinitions\":{},\"images\":{},\"modules\":{},\"peTimestamp\":{},\"peTimestampUtc\":\"{}\"}}",
+            match_,
+            meta.version,
+            meta_types,
+            dll_types.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            meta.image_defs.len(),
+            modules.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            pe_ts,
+            buildinfo::timestamp_utc(pe_ts)
+        );
+    } else {
+        ui::banner("muvdump - verify pair");
+        ui::kv("metadata", &paths.meta.display().to_string());
+        ui::kv("binary", &paths.asm.display().to_string());
+        ui::kv("build time", buildinfo::timestamp_utc(pe_ts));
+        ui::kv(
+            "type defs (dll/meta)",
+            &format!(
+                "{} / {}",
+                dll_types.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                meta_types
+            ),
+        );
+        ui::kv(
+            "modules / images",
+            &format!(
+                "{} / {}",
+                modules.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                meta.image_defs.len()
+            ),
+        );
+        if match_ {
+            ui::ok("MATCH - GameAssembly.dll and global-metadata.dat are the same build");
+        } else {
+            ui::fail("MISMATCH - files are from different builds");
+        }
+    }
+    if match_ {
+        Ok(())
+    } else {
+        Err("pair mismatch".into())
+    }
+}
+
+fn run_schema_diff(opts: Opts) -> Result<(), String> {
+    let old = opts
+        .query
+        .first()
+        .ok_or("schema-diff needs <old.json> <new.json>")?;
+    let new = opts
+        .query
+        .get(1)
+        .ok_or("schema-diff needs <old.json> <new.json>")?;
+    let old_json = std::fs::read_to_string(old).map_err(|e| format!("read {old}: {e}"))?;
+    let new_json = std::fs::read_to_string(new).map_err(|e| format!("read {new}: {e}"))?;
+    let oj = muvdump::json::parse(&old_json)?;
+    let nj = muvdump::json::parse(&new_json)?;
+    let text = diff::schema_diff(&oj, &nj, &opts.only);
+    print!("{text}");
     Ok(())
 }

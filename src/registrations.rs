@@ -396,7 +396,10 @@ pub fn probe_code_registration(pe: &PeImage) -> Option<(u64, usize, usize)> {
                 return false;
             };
             match pe.read_cstring_at_va(name_ptr) {
-                Some(name) if name.ends_with(".dll") => {}
+                Some(name)
+                    if !name.is_empty()
+                        && name.len() < 128
+                        && name.chars().all(|c| c.is_ascii_graphic()) => {}
                 _ => return false,
             }
             let Some(method_count) = pe.u64_at_va(module_ptr + 8) else {
