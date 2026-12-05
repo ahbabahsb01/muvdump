@@ -323,8 +323,9 @@ fn pasted_multi_metadata_folder_offers_a_numbered_pair_selection() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("This folder contains multiple metadata files"));
+    let canonical_metadata = standard.join("global-metadata.dat").canonicalize().unwrap();
     assert!(
-        stdout.contains(&standard.join("global-metadata.dat").display().to_string()),
+        stdout.contains(&muvdump::ui::path(&canonical_metadata)),
         "{stdout}"
     );
     assert!(stdout.contains("Game selected. Build SDK will check file compatibility"));
