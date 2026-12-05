@@ -18,8 +18,23 @@ jobs:
         run: choco install mingw -y --no-progress
       - name: Build
         run: cargo build --release --locked
+      - name: Test tagged source
+        run: cargo test --release --locked
+      - name: Check version and generate checksum
+        shell: pwsh
+        run: |
+          $expected = "muvdump " + $env:GITHUB_REF_NAME.TrimStart('v')
+          $actual = & .\target\release\muvdump.exe --version
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw "Tag/version mismatch: $expected vs $actual" }
+          $embedded = (Get-Item target/release/muvdump.exe).VersionInfo.ProductVersion
+          if ($embedded -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw "Missing or wrong Windows resources: $embedded" }
+          $hash = (Get-FileHash target/release/muvdump.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  muvdump.exe" | Set-Content -Encoding ascii target/release/SHA256SUMS.txt
       - name: Publish release with exe
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/muvdump.exe
+          files: |
+            target/release/muvdump.exe
+            target/release/SHA256SUMS.txt
+          fail_on_unmatched_files: true
           generate_release_notes: true

@@ -27,19 +27,15 @@ pub struct BuildInfo {
     pub asm_path: String,
 }
 
-pub fn read_pe_timestamp(path: &Path) -> u32 {
-    let Ok(bytes) = std::fs::read(path) else {
-        return 0;
+pub fn pe_timestamp(bytes: &[u8]) -> u32 {
+    let read = || -> Option<u32> {
+        let pe = u32::from_le_bytes(bytes.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        let at = pe.checked_add(8)?;
+        Some(u32::from_le_bytes(
+            bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
     };
-    if bytes.len() < 0x40 {
-        return 0;
-    }
-    let e_lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
-    let at = e_lfanew + 8;
-    if at + 4 > bytes.len() {
-        return 0;
-    }
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    read().unwrap_or(0)
 }
 
 pub fn compute(
@@ -48,13 +44,21 @@ pub fn compute(
     asm_path: &Path,
     regs: Option<&Registrations>,
 ) -> Result<BuildInfo, String> {
-    let metadata_sha256 = hash::sha256_file(meta_path)?;
-    let binary_sha256 = hash::sha256_file(asm_path)?;
-    let metadata_bytes = std::fs::metadata(meta_path).map(|m| m.len()).unwrap_or(0);
-    let binary_bytes = std::fs::metadata(asm_path).map(|m| m.len()).unwrap_or(0);
-    let pe_timestamp = read_pe_timestamp(asm_path);
-    let short = &metadata_sha256[..8.min(metadata_sha256.len())];
-    let build_id = format!("{short}-{pe_timestamp:08x}");
+    // Fingerprint the immutable bytes used for parsing, not files reopened after an update.
+    let fallback;
+    let binary = if let Some(regs) = regs {
+        &regs.pe.bytes
+    } else {
+        fallback =
+            std::fs::read(asm_path).map_err(|e| format!("read {}: {e}", asm_path.display()))?;
+        &fallback
+    };
+    let metadata_sha256 = hash::sha256_hex(&meta.bytes);
+    let binary_sha256 = hash::sha256_hex(binary);
+    let metadata_bytes = meta.bytes.len() as u64;
+    let binary_bytes = binary.len() as u64;
+    let pe_timestamp = pe_timestamp(binary);
+    let build_id = format!("{}-{}", &metadata_sha256[..16], &binary_sha256[..16]);
     Ok(BuildInfo {
         build_id,
         metadata_sha256,
@@ -71,10 +75,6 @@ pub fn compute(
         meta_path: meta_path.display().to_string(),
         asm_path: asm_path.display().to_string(),
     })
-}
-
-fn json_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 pub fn timestamp_utc(pe_timestamp: u32) -> String {
@@ -111,21 +111,42 @@ impl BuildInfo {
             self.pe_timestamp,
             timestamp_utc(self.pe_timestamp)
         ));
-        s.push_str(&format!("  \"metadataSha256\": \"{}\",\n", self.metadata_sha256));
-        s.push_str(&format!("  \"metadataVersion\": {},\n", self.metadata_version));
+        s.push_str(&format!(
+            "  \"metadataSha256\": \"{}\",\n",
+            self.metadata_sha256
+        ));
+        s.push_str(&format!(
+            "  \"metadataVersion\": {},\n",
+            self.metadata_version
+        ));
         s.push_str(&format!("  \"metadataBytes\": {},\n", self.metadata_bytes));
-        s.push_str(&format!("  \"binarySha256\": \"{}\",\n", self.binary_sha256));
+        s.push_str(&format!(
+            "  \"binarySha256\": \"{}\",\n",
+            self.binary_sha256
+        ));
         s.push_str(&format!("  \"binaryBytes\": {},\n", self.binary_bytes));
         s.push_str(&format!("  \"images\": {},\n", self.images));
-        s.push_str(&format!("  \"typeDefinitions\": {},\n", self.type_definitions));
+        s.push_str(&format!(
+            "  \"typeDefinitions\": {},\n",
+            self.type_definitions
+        ));
         s.push_str(&format!("  \"methods\": {},\n", self.methods));
-        s.push_str(&format!("  \"codeRegistration\": {},\n", self.code_registration));
+        s.push_str(&format!(
+            "  \"codeRegistration\": {},\n",
+            self.code_registration
+        ));
         s.push_str(&format!(
             "  \"metadataRegistration\": {},\n",
             self.metadata_registration
         ));
-        s.push_str(&format!("  \"metadataPath\": \"{}\",\n", json_escape(&self.meta_path)));
-        s.push_str(&format!("  \"binaryPath\": \"{}\"\n", json_escape(&self.asm_path)));
+        s.push_str(&format!(
+            "  \"metadataPath\": {},\n",
+            crate::json::quote(&self.meta_path)
+        ));
+        s.push_str(&format!(
+            "  \"binaryPath\": {}\n",
+            crate::json::quote(&self.asm_path)
+        ));
         s.push_str("}\n");
         s
     }
@@ -141,4 +162,53 @@ pub fn summary_line(b: &BuildInfo) -> String {
         b.methods,
         &b.metadata_sha256[..8.min(b.metadata_sha256.len())]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_handle_truncated_headers() {
+        assert_eq!(pe_timestamp(&[]), 0);
+        let mut bytes = vec![0; 128];
+        bytes[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        bytes[72..76].copy_from_slice(&1234u32.to_le_bytes());
+        assert_eq!(pe_timestamp(&bytes), 1234);
+        bytes[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(pe_timestamp(&bytes), 0);
+    }
+
+    #[test]
+    fn identity_uses_both_content_hashes_and_the_parsed_metadata_snapshot() {
+        let mut bytes = vec![0; 256];
+        bytes[..4].copy_from_slice(&0xfab11bafu32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&31i32.to_le_bytes());
+        let meta = Metadata::from_bytes(bytes).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "muvdump-fingerprint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"binary one").unwrap();
+        let a = compute(&meta, Path::new("metadata-not-reopened.dat"), &path, None).unwrap();
+        std::fs::write(&path, b"binary two").unwrap();
+        let mut b = compute(&meta, Path::new("metadata-not-reopened.dat"), &path, None).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(a.metadata_sha256, hash::sha256_hex(&meta.bytes));
+        assert_eq!(a.pe_timestamp, b.pe_timestamp);
+        assert_ne!(a.build_id, b.build_id);
+        b.meta_path = "E:\\Game\\a\n\"b\"".into();
+        assert_eq!(
+            crate::json::parse(&b.to_json())
+                .unwrap()
+                .get("metadataPath")
+                .unwrap()
+                .as_str(),
+            Some(b.meta_path.as_str())
+        );
+    }
 }

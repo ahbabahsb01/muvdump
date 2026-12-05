@@ -32,7 +32,8 @@ fn json_escape(s: &str) -> String {
 // ---------------------------------------------------------------- strings ----
 
 pub fn write_string_literals(meta: &Metadata, path: &Path) -> Result<usize, String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = std::io::BufWriter::new(file);
     w.write_all(b"[\n").map_err(|e| e.to_string())?;
     let mut count = 0usize;
@@ -99,7 +100,8 @@ pub fn collect_addresses(
 }
 
 pub fn write_addresses_json(entries: &[AddressEntry], path: &Path) -> Result<u64, String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = std::io::BufWriter::new(file);
     w.write_all(b"[\n").map_err(|e| e.to_string())?;
     let mut buf = String::new();
@@ -114,7 +116,11 @@ pub fn write_addresses_json(entries: &[AddressEntry], path: &Path) -> Result<u64
             json_escape(&e.method),
             e.rva,
             e.va,
-            if e.slot == u16::MAX { -1 } else { e.slot as i32 }
+            if e.slot == u16::MAX {
+                -1
+            } else {
+                e.slot as i32
+            }
         );
         if buf.len() > (1 << 16) {
             w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
@@ -138,7 +144,11 @@ pub fn write_addresses_h(entries: &[AddressEntry], path: &Path) -> Result<u64, S
             n += 1;
             id = format!("{base}_{n}");
         }
-        let _ = writeln!(out, "constexpr std::uintptr_t {id} = 0x{:X}; // {}", e.rva, e.va);
+        let _ = writeln!(
+            out,
+            "constexpr std::uintptr_t {id} = 0x{:X}; // {}",
+            e.rva, e.va
+        );
     }
     out.push_str("}}\n");
     std::fs::write(path, &out).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -166,7 +176,11 @@ pub fn find_by_address(meta: &Metadata, reg: &Registrations, addr: u64) -> Vec<S
                     "{}::{}{}",
                     meta.type_name(ti),
                     meta.string(md.name_index),
-                    if md.parameter_count > 0 { "(...)" } else { "()" }
+                    if md.parameter_count > 0 {
+                        "(...)"
+                    } else {
+                        "()"
+                    }
                 ));
             }
         }
@@ -201,7 +215,12 @@ fn cs_ident(s: &str) -> String {
     if out.is_empty() {
         out.push('_');
     }
-    if out.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+    if out
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+    {
         out.insert(0, '_');
     }
     out
@@ -212,8 +231,20 @@ fn cs_ref(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '.' | '<' | '>' | ',' | '[' | ']' | '*'
-            | '&' | ' ' | '?' => out.push(c),
+            'a'..='z'
+            | 'A'..='Z'
+            | '0'..='9'
+            | '_'
+            | '.'
+            | '<'
+            | '>'
+            | ','
+            | '['
+            | ']'
+            | '*'
+            | '&'
+            | ' '
+            | '?' => out.push(c),
             _ => out.push('_'),
         }
     }
@@ -267,7 +298,10 @@ fn cs_decl(meta: &Metadata, registry: &TypeRegistry, ti: usize) -> String {
         }
     }
     for i in 0..td.interfaces_count as i32 {
-        if let Some(idx) = meta.interface_indices.get((td.interfaces_start + i) as usize) {
+        if let Some(idx) = meta
+            .interface_indices
+            .get((td.interfaces_start + i) as usize)
+        {
             bases.push(cs_type_name(meta, registry, *idx));
         }
     }
@@ -278,7 +312,12 @@ fn cs_decl(meta: &Metadata, registry: &TypeRegistry, ti: usize) -> String {
     out
 }
 
-fn cs_method_sig(meta: &Metadata, registry: &TypeRegistry, td: &crate::metadata::TypeDef, mi: i32) -> String {
+fn cs_method_sig(
+    meta: &Metadata,
+    registry: &TypeRegistry,
+    td: &crate::metadata::TypeDef,
+    mi: i32,
+) -> String {
     let Some(md) = meta.method_defs.get(mi as usize) else {
         return String::new();
     };
@@ -287,7 +326,10 @@ fn cs_method_sig(meta: &Metadata, registry: &TypeRegistry, td: &crate::metadata:
     // Generic method parameters.
     let gps = meta.generic_parameters_of(md.generic_container_index);
     if !gps.is_empty() {
-        let names: Vec<String> = gps.iter().map(|g| cs_ident(meta.string(g.name_index))).collect();
+        let names: Vec<String> = gps
+            .iter()
+            .map(|g| cs_ident(meta.string(g.name_index)))
+            .collect();
         name.push('<');
         name.push_str(&names.join(", "));
         name.push('>');
@@ -307,7 +349,12 @@ fn cs_method_sig(meta: &Metadata, registry: &TypeRegistry, td: &crate::metadata:
                 }
             }
         }
-        let _ = write!(p, "{} {}", cs_ref(&registry.name_of_index(pd.type_index)), cs_ident(meta.string(pd.name_index)));
+        let _ = write!(
+            p,
+            "{} {}",
+            cs_ref(&registry.name_of_index(pd.type_index)),
+            cs_ident(meta.string(pd.name_index))
+        );
         params.push(p);
     }
     let is_abstract = md.flags & 0x400 != 0 || td.flags & 0x20 != 0;
@@ -355,7 +402,10 @@ fn cs_emit_type(
             let Some(fd) = meta.field_defs.get(fi) else {
                 continue;
             };
-            let attrs = registry.type_at(fd.type_index).map(|t| t.attrs).unwrap_or(0);
+            let attrs = registry
+                .type_at(fd.type_index)
+                .map(|t| t.attrs)
+                .unwrap_or(0);
             if attrs & 0x40 != 0 {
                 continue; // const
             }
@@ -373,7 +423,9 @@ fn cs_emit_type(
             };
             let (pty, accessors) = if pd.get >= 0 {
                 let m = meta.method_defs.get((td.method_start + pd.get) as usize);
-                let ty = m.map(|m| registry.name_of_index(m.return_type)).unwrap_or_default();
+                let ty = m
+                    .map(|m| registry.name_of_index(m.return_type))
+                    .unwrap_or_default();
                 (cs_ref(&ty), "get; set;")
             } else if pd.set >= 0 {
                 let m = meta.method_defs.get((td.method_start + pd.set) as usize);
@@ -417,20 +469,27 @@ pub fn write_cs_stubs(
     let children = cs_children_map(meta, registry);
     let mut files = 0usize;
     let mut bytes = 0u64;
+    let mut used_names = std::collections::HashSet::new();
     for image in &meta.image_defs {
         let image_name = meta.string(image.name_index);
-        let stem = image_name.trim_end_matches(".dll");
-        let file_name = format!("{}.cs", sanitize_ident(stem));
+        let file_name = image_file_name(image_name, &mut used_names);
         let mut out = String::new();
-        let _ = writeln!(out, "// <auto-generated> muvdump - C# stubs for {image_name}");
-        let _ = writeln!(out, "// Reference stubs. Signatures are approximate; not guaranteed to compile as-is.");
+        let _ = writeln!(
+            out,
+            "// <auto-generated> muvdump - C# stubs for {image_name}"
+        );
+        let _ = writeln!(
+            out,
+            "// Reference stubs. Signatures are approximate; not guaranteed to compile as-is."
+        );
 
         let type_start = image.type_start;
         let type_end = image.type_start + image.type_count as i32;
 
         // group top-level types by namespace, preserving order
         let mut ns_order: Vec<String> = Vec::new();
-        let mut ns_types: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut ns_types: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
         for ti in type_start..type_end {
             let td = &meta.type_defs[ti as usize];
             if registry.declaring_type_def(ti as usize).is_some() {
@@ -449,7 +508,14 @@ pub fn write_cs_stubs(
                 let _ = writeln!(out, "namespace {ns}\n{{");
             }
             for &ti in &ns_types[ns] {
-                cs_emit_type(meta, registry, &children, ti, if open_ns { 1 } else { 0 }, &mut out);
+                cs_emit_type(
+                    meta,
+                    registry,
+                    &children,
+                    ti,
+                    if open_ns { 1 } else { 0 },
+                    &mut out,
+                );
                 out.push('\n');
             }
             if open_ns {
@@ -465,12 +531,53 @@ pub fn write_cs_stubs(
     Ok((files, bytes))
 }
 
+fn image_file_name(image: &str, used: &mut std::collections::HashSet<String>) -> String {
+    // ASCII identifiers cannot contain separators, drive prefixes or dot segments.
+    let mut stem = sanitize_ident(image.trim_end_matches(".dll"));
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        stem.push('_');
+    }
+    let mut name = format!("{stem}.cs");
+    let mut suffix = 0usize;
+    while !used.insert(name.to_ascii_lowercase()) {
+        suffix += 1;
+        name = format!("{stem}_{suffix}.cs");
+    }
+    name
+}
+
 // ------------------------------------------------------- RE export ----------
 
 fn re_method_name(meta: &Metadata, ti: usize, mi: usize) -> String {
     let ty = meta.type_name(ti);
     let md = &meta.method_defs[mi];
-    let sep = if meta.string(md.name_index).starts_with(".ctor") || meta.string(md.name_index).starts_with(".cctor") {
+    let sep = if meta.string(md.name_index).starts_with(".ctor")
+        || meta.string(md.name_index).starts_with(".cctor")
+    {
         ""
     } else {
         "::"
@@ -484,9 +591,11 @@ pub fn write_script_json(
     reg: &Registrations,
     path: &Path,
 ) -> Result<u64, String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = std::io::BufWriter::new(file);
-    w.write_all(b"{\n\"ScriptMethod\":[\n").map_err(|e| e.to_string())?;
+    w.write_all(b"{\n\"ScriptMethod\":[\n")
+        .map_err(|e| e.to_string())?;
     let mut buf = String::new();
     let mut first = true;
     for (ti, td) in meta.type_defs.iter().enumerate() {
@@ -649,9 +758,16 @@ fn c_type(registry: &TypeRegistry, index: i32) -> String {
     }
 }
 
-pub fn write_il2cpp_h(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<u64, String> {
+pub fn write_il2cpp_h(
+    meta: &Metadata,
+    registry: &TypeRegistry,
+    path: &Path,
+) -> Result<u64, String> {
     let mut out = String::from(
-        "// <auto-generated> muvdump - il2cpp.h\n#pragma once\n#include <cstdint>\n\n#define MUVD_UNUSED(x) (void)(x)\n\n",
+        "// <auto-generated> muvdump - il2cpp.h\n\
+         // Illustrative declarations only: these are not ABI-correct memory layouts.\n\
+         // Do not cast game memory to these structs; use offsets.hpp/schema.json for offsets.\n\
+         #pragma once\n#include <cstdint>\n\n#define MUVD_UNUSED(x) (void)(x)\n\n",
     );
     for (ti, td) in meta.type_defs.iter().enumerate() {
         if td.field_count == 0 || td.is_enum() {
@@ -665,7 +781,10 @@ pub fn write_il2cpp_h(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> 
             let Some(fd) = meta.field_defs.get(fi) else {
                 continue;
             };
-            let attrs = registry.type_at(fd.type_index).map(|t| t.attrs).unwrap_or(0);
+            let attrs = registry
+                .type_at(fd.type_index)
+                .map(|t| t.attrs)
+                .unwrap_or(0);
             if attrs & 0x10 != 0 {
                 continue; // static
             }
@@ -680,7 +799,11 @@ pub fn write_il2cpp_h(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> 
                     );
                 }
                 None => {
-                    let _ = writeln!(out, "    {cty} {};", sanitize_ident(meta.string(fd.name_index)));
+                    let _ = writeln!(
+                        out,
+                        "    {cty} {};",
+                        sanitize_ident(meta.string(fd.name_index))
+                    );
                 }
             }
         }
@@ -771,7 +894,10 @@ pub fn write_hooks(
     }
 
     // unique member identifier: bare name, or name_paramcount when overloaded
-    let ident_for = |members: &[usize], entry: &HookEntry, used: &mut std::collections::HashSet<String>| -> String {
+    let ident_for = |members: &[usize],
+                     entry: &HookEntry,
+                     used: &mut std::collections::HashSet<String>|
+     -> String {
         let overloaded = members
             .iter()
             .filter(|&&i| entries[i].method == entry.method)
@@ -791,7 +917,8 @@ pub fn write_hooks(
         id
     };
 
-    let mut cs = String::from("// <auto-generated> muvdump - hook targets\nnamespace MuvSdk.Hooks\n{\n");
+    let mut cs =
+        String::from("// <auto-generated> muvdump - hook targets\nnamespace MuvSdk.Hooks\n{\n");
     let mut h = String::from("// <auto-generated> muvdump - hook targets (RVA)\n#pragma once\n#include <cstdint>\n\nnamespace muvsdk { namespace hooks {\n");
     for (ty, members) in &groups {
         let cls = sanitize_ident(ty);
@@ -804,7 +931,11 @@ pub fn write_hooks(
             let id_cs = ident_for(members, e, &mut used_cs);
             let id_h = ident_for(members, e, &mut used_h);
             let _ = writeln!(cs, "        public const int {id_cs} = 0x{:X};", e.rva);
-            let _ = writeln!(h, "constexpr std::uintptr_t {id_h} = 0x{:X}; // {:#x}", e.rva, e.va);
+            let _ = writeln!(
+                h,
+                "constexpr std::uintptr_t {id_h} = 0x{:X}; // {:#x}",
+                e.rva, e.va
+            );
         }
         cs.push_str("    }\n\n");
         h.push_str("}\n");
@@ -835,16 +966,23 @@ pub fn write_hooks(
     std::fs::write(&cs_path, &cs).map_err(|e| e.to_string())?;
     std::fs::write(&h_path, &h).map_err(|e| e.to_string())?;
     std::fs::write(&js_path, &js).map_err(|e| e.to_string())?;
-    Ok((entries.len(), cs.len() as u64, h.len() as u64, js.len() as u64))
+    Ok((
+        entries.len(),
+        cs.len() as u64,
+        h.len() as u64,
+        js.len() as u64,
+    ))
 }
 pub fn write_ghidra_struct_py(path: &Path) -> Result<(), String> {
     let script = r#"# <auto-generated> muvdump - build structures in Ghidra from script.json (ScriptFields)
 # Run with: Script Manager > Run (python). Keep script.json next to this file.
-import json, os
-from ghidra.program.model.data import CategoryPath, StructureDataType
+# Field types/sizes are unavailable: byte spans end at the next known offset.
+# The final field occupies one placeholder byte; overlaps share a label.
+import io, json, os
+from ghidra.program.model.data import ArrayDataType, CategoryPath, StructureDataType, Undefined1DataType
 
 here = os.path.dirname(os.path.abspath(str(getSourceFile())))
-with open(os.path.join(here, "script.json"), "r", encoding="utf-8") as f:
+with io.open(os.path.join(here, "script.json"), "r", encoding="utf-8") as f:
     data = json.load(f)
 
 dtm = currentProgram.getDataTypeManager()
@@ -855,23 +993,23 @@ for fld in data.get("ScriptFields", []):
 
 count = 0
 for tname, fields in by_type.items():
-    fields.sort(key=lambda x: x["Offset"])
-    last = 0
-    size = fields[-1]["Offset"] + 8 if fields else 1
-    struct = StructureDataType(root, tname.replace(".", "_"), size)
+    by_offset = {}
     for fld in fields:
-        off = fld["Offset"]
-        if off > last:
-            struct.insertAtOffset(last, _bytePtr(), off - last, "pad", None)
-        struct.insertAtOffset(off, _bytePtr(), 8, fld["Name"], None)
-        last = off + 8
+        by_offset.setdefault(int(fld["Offset"]), []).append(fld["Name"])
+    offsets = sorted(by_offset)
+    size = offsets[-1] + 1
+    struct = StructureDataType(root, tname.replace(".", "_"), size)
+    for i, off in enumerate(offsets):
+        length = offsets[i + 1] - off if i + 1 < len(offsets) else 1
+        span = ArrayDataType(Undefined1DataType.dataType, length, 1)
+        struct.replaceAtOffset(off, span, length, by_offset[off][0],
+                               "Unknown field size; names at offset: " + ", ".join(by_offset[off]))
     dtm.addDataType(struct, None)
     count += 1
 print("muvdump: created %d structures" % count)
 "#;
     std::fs::write(path, script).map_err(|e| format!("write {}: {e}", path.display()))
 }
-
 
 /// Write a csproj that compiles all `.cs` in `dir` into one assembly.
 pub fn write_csproj(dir: &Path, name: &str) -> Result<(), String> {
@@ -895,9 +1033,9 @@ pub fn write_csproj(dir: &Path, name: &str) -> Result<(), String> {
 
 // -------------------------------------------------------- DummyDll builder ---
 //
-// Writes a small C# project that uses Mono.Cecil to emit one loadable .NET
-// assembly per game image from `schema.json`. This produces a real DummyDll
-// (no C# compiler needed on the dumped types).
+// Writes a small C# project that uses Mono.Cecil to emit names-only .NET
+// browsing skeletons from `schema.json`. Signatures, generics and layouts
+// are not reconstructed (no C# compiler needed on the dumped types).
 
 const DUMMYDLL_CSPROJ: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -924,7 +1062,7 @@ using Mono.Cecil.Cil;
 
 class MuvDummy
 {
-    static void Main(string[] args)
+    static int Main(string[] args)
     {
         string root = args.Length > 0 ? args[0] : Directory.GetCurrentDirectory();
         string schemaPath = Path.Combine(root, "schema.json");
@@ -943,22 +1081,31 @@ class MuvDummy
             list.Add(c.Clone());
         }
 
-        int ok = 0, skipped = 0;
+        int ok = 0, skipped = 0, failed = 0;
+        var usedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var written = new List<string>();
         foreach (var kv in byImage)
         {
             string nm = Path.GetFileNameWithoutExtension(kv.Key);
             if (IsBcl(nm)) { skipped++; continue; }
-            try { BuildImage(kv.Key, kv.Value, outDir); ok++; }
-            catch (Exception e) { Console.Error.WriteLine("failed " + kv.Key + ": " + e.Message); }
+            try
+            {
+                string outputPath = Path.Combine(outDir, ImageFileName(nm, usedFiles));
+                BuildImage(kv.Key, kv.Value, outputPath);
+                written.Add(outputPath);
+                ok++;
+            }
+            catch (Exception e) { failed++; Console.Error.WriteLine("failed " + kv.Key + ": " + e.Message); }
         }
 
         int verified = 0, bad = 0;
-        foreach (var f in Directory.GetFiles(outDir, "*.dll"))
+        foreach (var f in written)
         {
             try { using var a = AssemblyDefinition.ReadAssembly(f); verified++; }
             catch { bad++; Console.Error.WriteLine("verify failed " + f); }
         }
-        Console.WriteLine("muvdump: wrote " + ok + " assemblies (skipped " + skipped + " BCL), verified " + verified + " (" + bad + " bad) -> " + outDir);
+        Console.WriteLine("muvdump: wrote " + ok + " assemblies (skipped " + skipped + " BCL, " + failed + " failed), verified " + verified + " (" + bad + " bad) -> " + outDir);
+        return failed == 0 && bad == 0 && ok > 0 ? 0 : 1;
     }
 
     static bool IsBcl(string n)
@@ -967,11 +1114,24 @@ class MuvDummy
             || n.StartsWith("System.") || n.StartsWith("Mono.");
     }
 
-    static void BuildImage(string image, List<JsonElement> classes, string outDir)
+    static string ImageFileName(string name, HashSet<string> used)
+    {
+        string stem = Sanitize(name);
+        string upper = stem.ToUpperInvariant();
+        if (upper is "CON" or "PRN" or "AUX" or "NUL"
+            or "COM1" or "COM2" or "COM3" or "COM4" or "COM5" or "COM6" or "COM7" or "COM8" or "COM9"
+            or "LPT1" or "LPT2" or "LPT3" or "LPT4" or "LPT5" or "LPT6" or "LPT7" or "LPT8" or "LPT9")
+            stem += "_";
+        string file = stem + ".dll";
+        for (int suffix = 1; !used.Add(file); suffix++) file = stem + "_" + suffix + ".dll";
+        return file;
+    }
+
+    static void BuildImage(string image, List<JsonElement> classes, string outputPath)
     {
         string asmName = Path.GetFileNameWithoutExtension(image);
         if (asmName.Length == 0) asmName = "Unknown";
-        var asm = AssemblyDefinition.CreateAssembly(
+        using var asm = AssemblyDefinition.CreateAssembly(
             new AssemblyNameDefinition(asmName, new Version(0, 0, 0, 0)), asmName, ModuleKind.Dll);
         var module = asm.MainModule;
 
@@ -1056,7 +1216,7 @@ class MuvDummy
                 }
         }
 
-        asm.Write(Path.Combine(outDir, Sanitize(asmName) + ".dll"));
+        asm.Write(outputPath);
     }
 
     static string Sanitize(string s)
@@ -1080,4 +1240,221 @@ pub fn write_dummydll_builder(dir: &Path) -> Result<(), String> {
     std::fs::write(build.join("Program.cs"), DUMMYDLL_PROGRAM)
         .map_err(|e| format!("write Program.cs: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "muvdump-export-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn image_file_names_are_local_unique_and_deterministic() {
+        let names = [
+            "Assembly-CSharp.dll",
+            "../escape.dll",
+            "..\\escape.dll",
+            "C:\\escape.dll",
+            "/escape.dll",
+            "a-b.dll",
+            "a_b.dll",
+            "A_B.dll",
+            "CON.dll",
+            "con.dll",
+            "NUL.dll",
+            "",
+            "..",
+        ];
+        let allocate = || {
+            let mut used = std::collections::HashSet::new();
+            names
+                .iter()
+                .map(|name| image_file_name(name, &mut used))
+                .collect::<Vec<_>>()
+        };
+        let files = allocate();
+        assert_eq!(files, allocate());
+        assert_eq!(files[0], "Assembly_CSharp.cs");
+        assert_eq!(
+            files[5..11],
+            [
+                "a_b.cs",
+                "a_b_1.cs",
+                "A_B_2.cs",
+                "CON_.cs",
+                "con__1.cs",
+                "NUL_.cs"
+            ]
+        );
+        let dir = Path::new("output");
+        let mut used = std::collections::HashSet::new();
+        for file in files {
+            assert_eq!(Path::new(&file).components().count(), 1);
+            assert_eq!(dir.join(&file).parent(), Some(dir));
+            assert!(used.insert(file.to_ascii_lowercase()));
+            assert!(file
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'.'));
+        }
+    }
+
+    #[test]
+    fn cs_stub_images_cannot_escape_or_overwrite_each_other() {
+        use crate::metadata::ImageDef;
+        let mut bytes = vec![0; 256];
+        bytes[..4].copy_from_slice(&crate::metadata::MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&31i32.to_le_bytes());
+        for pair in 0..31 {
+            bytes[8 + pair * 8..12 + pair * 8].copy_from_slice(&256u32.to_le_bytes());
+        }
+        let mut meta = Metadata::from_bytes(bytes).unwrap();
+        let names = [
+            "../escape.dll",
+            "..\\escape.dll",
+            "a-b.dll",
+            "a_b.dll",
+            "A_B.dll",
+            "CON.dll",
+        ];
+        for name in names {
+            let name_index = (meta.bytes.len() - 256) as u32;
+            meta.bytes.extend_from_slice(name.as_bytes());
+            meta.bytes.push(0);
+            meta.image_defs.push(ImageDef {
+                name_index,
+                assembly_index: -1,
+                type_start: 0,
+                type_count: 0,
+                exported_type_start: 0,
+                exported_type_count: 0,
+                entry_point_index: -1,
+                token: 0,
+                custom_attribute_start: 0,
+                custom_attribute_count: 0,
+            });
+        }
+        meta.header.string.size = (meta.bytes.len() - 256) as u32;
+        let registry = TypeRegistry::build(&meta, None);
+        let temp = TempDir::new();
+        let dir = temp.0.join("stubs");
+        assert_eq!(
+            write_cs_stubs(&meta, &registry, &dir).unwrap().0,
+            names.len()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
+        let mut used = std::collections::HashSet::new();
+        for name in names {
+            let path = dir.join(image_file_name(name, &mut used));
+            let source = std::fs::read_to_string(path).unwrap();
+            assert!(source.starts_with(&format!(
+                "// <auto-generated> muvdump - C# stubs for {name}\n"
+            )));
+        }
+        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn generated_ghidra_struct_script_preserves_offsets() {
+        let temp = TempDir::new();
+        let script = temp.0.join("ghidra_struct.py");
+        write_ghidra_struct_py(&script).unwrap();
+        std::fs::write(
+            temp.0.join("script.json"),
+            r#"{"ScriptFields":[
+            {"Type":"Example","Name":"later","Offset":32},
+            {"Type":"Example","Name":"first","Offset":16},
+            {"Type":"Example","Name":"second","Offset":20},
+            {"Type":"Example","Name":"alias","Offset":20}] }"#,
+        )
+        .unwrap();
+        // Exercise the emitted script with the documented Ghidra API surface.
+        let harness = r#"import runpy, sys, types
+data = types.ModuleType("ghidra.program.model.data")
+for name in ["ghidra", "ghidra.program", "ghidra.program.model"]:
+    sys.modules[name] = types.ModuleType(name)
+sys.modules[data.__name__] = data
+class Undefined1DataType:
+    dataType = object()
+class ArrayDataType:
+    def __init__(self, element, length, width):
+        assert element is Undefined1DataType.dataType and width == 1
+        self.length = length
+class StructureDataType:
+    def __init__(self, category, name, size):
+        self.name, self.size, self.fields = name, size, []
+    def replaceAtOffset(self, offset, span, length, name, comment):
+        assert 0 <= offset < offset + length <= self.size
+        assert length == span.length
+        assert not self.fields or self.fields[-1][0] + self.fields[-1][1] <= offset
+        self.fields.append((offset, length, name, comment))
+class Manager:
+    def __init__(self): self.structures = []
+    def addDataType(self, struct, conflict): self.structures.append(struct)
+class Program:
+    def getDataTypeManager(self): return manager
+data.CategoryPath = str
+data.StructureDataType = StructureDataType
+data.ArrayDataType = ArrayDataType
+data.Undefined1DataType = Undefined1DataType
+manager = Manager()
+runpy.run_path(sys.argv[1], init_globals={"currentProgram": Program(), "getSourceFile": lambda: sys.argv[1]})
+struct, = manager.structures
+assert struct.name == "Example" and struct.size == 33
+assert [(o, n, name) for o, n, name, _ in struct.fields] == [(16, 4, "first"), (20, 12, "second"), (32, 1, "later")]
+assert "alias" in struct.fields[1][3]
+"#;
+        let source = std::fs::read_to_string(&script).unwrap();
+        assert!(!source.contains("_bytePtr"));
+        assert!(!source.contains("insertAtOffset"));
+        match std::process::Command::new("python")
+            .args(["-c", harness])
+            .arg(script)
+            .output()
+        {
+            Ok(result) => assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Python unavailable; skipped Ghidra API execution check");
+            }
+            Err(e) => panic!("run Python regression harness: {e}"),
+        }
+    }
+
+    #[test]
+    fn generated_dummydll_builder_reports_write_and_verify_failures() {
+        let temp = TempDir::new();
+        write_dummydll_builder(&temp.0).unwrap();
+        let program = std::fs::read_to_string(temp.0.join("build/Program.cs")).unwrap();
+        assert!(program.contains("static int Main(string[] args)"));
+        assert!(program.contains("catch (Exception e) { failed++;"));
+        assert!(program.contains("catch { bad++;"));
+        assert!(program.contains("return failed == 0 && bad == 0 && ok > 0 ? 0 : 1;"));
+        assert!(program.contains("foreach (var f in written)"));
+        assert!(!program.contains("Directory.GetFiles(outDir"));
+        assert!(program.contains("new HashSet<string>(StringComparer.OrdinalIgnoreCase)"));
+        assert!(program.contains("ImageFileName(nm, usedFiles)"));
+        assert!(program.contains("asm.Write(outputPath);"));
+        assert!(!program.contains("Sanitize(asmName) + \".dll\""));
+    }
 }

@@ -6,11 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 static COLOR: AtomicBool = AtomicBool::new(false);
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Keep machine-readable stdout free of progress messages.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
 
 pub fn init_color(disabled: bool) {
-    let on = !disabled
-        && std::io::stdout().is_terminal()
-        && std::env::var_os("NO_COLOR").is_none();
+    let on = !disabled && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     COLOR.store(on, Ordering::Relaxed);
 }
 
@@ -42,6 +46,9 @@ pub fn red(s: &str) -> String {
 }
 
 pub fn banner(title: impl AsRef<str>) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let title = title.as_ref();
     let line = "=".repeat(60);
     println!("{}", cyan(&line));
@@ -50,31 +57,49 @@ pub fn banner(title: impl AsRef<str>) {
 }
 
 pub fn step(msg: impl AsRef<str>) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let msg = msg.as_ref();
     println!("{} {}", cyan("::"), msg);
 }
 
 pub fn ok(msg: impl AsRef<str>) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let msg = msg.as_ref();
     println!("  {} {}", green("OK  "), msg);
 }
 
 pub fn warn(msg: impl AsRef<str>) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let msg = msg.as_ref();
     println!("  {} {}", yellow("WARN"), msg);
 }
 
 pub fn fail(msg: impl AsRef<str>) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let msg = msg.as_ref();
     println!("  {} {}", red("FAIL"), msg);
 }
 
 pub fn info(msg: impl AsRef<str>) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let msg = msg.as_ref();
     println!("  {} {}", dim(".."), msg);
 }
 
 pub fn kv(key: &str, value: impl AsRef<str>) {
+    if QUIET.load(Ordering::Relaxed) {
+        return;
+    }
     let value = value.as_ref();
     println!("   {:<22} {}", dim(key), value);
 }

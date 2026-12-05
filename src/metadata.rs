@@ -1,19 +1,61 @@
-//! Parser for `global-metadata.dat` (IL2CPP metadata v27..=31).
+//! Parser for `global-metadata.dat` (validated IL2CPP metadata v31 only).
 //!
 //! The file starts with a magic (`0xFAB11BAF`), a version, and a header of
 //! (offset, size) pairs for every metadata section. Section entries are fixed
-//! size records whose layout depends on the metadata version; the layouts used
-//! here match the v31 build of the game and v27..v30 variants where they only
-//! differ by a field or two.
+//! size records whose layout depends on the metadata version. Other versions
+//! are rejected rather than interpreted using an unvalidated layout.
 
 use std::path::Path;
 
 pub const MAGIC: u32 = 0xFAB1_1BAF;
 
+// Header order and record sizes for v31; byte blobs have a stride of one.
+const SECTION_LAYOUT: [(&str, u32); 31] = [
+    ("stringLiteral", 8),
+    ("stringLiteralData", 1),
+    ("string", 1),
+    ("events", 24),
+    ("properties", 20),
+    ("methods", 36),
+    ("parameterDefaultValues", 12),
+    ("fieldDefaultValues", 12),
+    ("fieldAndParameterDefaultValueData", 1),
+    ("fieldMarshaledSizes", 12),
+    ("parameters", 12),
+    ("fields", 12),
+    ("genericParameters", 16),
+    ("genericParameterConstraints", 4),
+    ("genericContainers", 16),
+    ("nestedTypes", 4),
+    ("interfaces", 4),
+    ("vtableMethods", 4),
+    ("interfaceOffsets", 8),
+    ("typeDefinitions", 88),
+    ("images", 40),
+    ("assemblies", 64),
+    ("fieldRefs", 8),
+    ("referencedAssemblies", 4),
+    ("attributeData", 1),
+    ("attributeDataRanges", 8),
+    ("unresolvedVirtualCallParameterTypes", 4),
+    ("unresolvedVirtualCallParameterRanges", 8),
+    ("windowsRuntimeTypeNames", 8),
+    ("windowsRuntimeStrings", 1),
+    ("exportedTypeDefinitions", 4),
+];
+const HEADER_SIZE: usize = 8 + SECTION_LAYOUT.len() * 8;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Section {
     pub offset: u32,
     pub size: u32,
+}
+
+impl Section {
+    fn data<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        let end = self.offset.checked_add(self.size)?;
+        bytes.get(self.offset as usize..end as usize)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,8 +263,11 @@ pub struct AttributeDataRange {
 }
 
 fn read_u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| format!("metadata offset overflow at {at:#x}"))?;
     bytes
-        .get(at..at + 4)
+        .get(at..end)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         .ok_or_else(|| format!("metadata truncated at {at:#x}"))
 }
@@ -232,8 +277,11 @@ fn read_i32_at(bytes: &[u8], at: usize) -> Result<i32, String> {
 }
 
 fn read_u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
+    let end = at
+        .checked_add(2)
+        .ok_or_else(|| format!("metadata offset overflow at {at:#x}"))?;
     bytes
-        .get(at..at + 2)
+        .get(at..end)
         .map(|s| u16::from_le_bytes([s[0], s[1]]))
         .ok_or_else(|| format!("metadata truncated at {at:#x}"))
 }
@@ -248,24 +296,24 @@ impl<'a> Cursor<'a> {
         Cursor { bytes, pos }
     }
 
-    fn u32(&mut self) -> u32 {
-        let v = read_u32_at(self.bytes, self.pos).expect("cursor in bounds");
+    fn u32(&mut self) -> Result<u32, String> {
+        let v = read_u32_at(self.bytes, self.pos)?;
         self.pos += 4;
-        v
+        Ok(v)
     }
 
-    fn i32(&mut self) -> i32 {
-        self.u32() as i32
+    fn i32(&mut self) -> Result<i32, String> {
+        self.u32().map(|v| v as i32)
     }
 
-    fn u16(&mut self) -> u16 {
-        let v = read_u16_at(self.bytes, self.pos).expect("cursor in bounds");
+    fn u16(&mut self) -> Result<u16, String> {
+        let v = read_u16_at(self.bytes, self.pos)?;
         self.pos += 2;
-        v
+        Ok(v)
     }
 
-    fn i16(&mut self) -> i16 {
-        self.u16() as i16
+    fn i16(&mut self) -> Result<i16, String> {
+        self.u16().map(|v| v as i16)
     }
 }
 
@@ -308,23 +356,38 @@ impl Metadata {
             ));
         }
         let version = read_i32_at(&bytes, 4)?;
-        if !(27..=31).contains(&version) {
+        if version != 31 {
             return Err(format!(
-                "metadata version {version} not supported (this dumper handles v27..=v31)"
+                "detected metadata v{version}; this parser supports v31; use a parser validated for the detected version"
             ));
         }
 
-        let mut pairs = Vec::new();
-        let mut at = 8;
-        while at + 8 <= bytes.len() && pairs.len() < 31 {
-            pairs.push(Section {
+        if bytes.len() < HEADER_SIZE {
+            return Err("metadata header truncated".into());
+        }
+        let mut pairs = Vec::with_capacity(SECTION_LAYOUT.len());
+        for (i, &(name, stride)) in SECTION_LAYOUT.iter().enumerate() {
+            let at = 8 + i * 8;
+            let section = Section {
                 offset: read_u32_at(&bytes, at)?,
                 size: read_u32_at(&bytes, at + 4)?,
-            });
-            at += 8;
-        }
-        if pairs.len() < 31 {
-            return Err("metadata header truncated".into());
+            };
+            if section.offset.checked_add(section.size).is_none() {
+                return Err(format!("metadata section '{name}' range overflows"));
+            }
+            if section.data(&bytes).is_none() {
+                return Err(format!("metadata section '{name}' out of bounds"));
+            }
+            if section.size != 0 && (section.offset as usize) < HEADER_SIZE {
+                return Err(format!("metadata section '{name}' overlaps the header"));
+            }
+            if section.size % stride != 0 {
+                return Err(format!(
+                    "metadata section '{name}' size {} is not divisible by record size {stride}",
+                    section.size
+                ));
+            }
+            pairs.push(section);
         }
         let header = Header {
             string_literal: pairs[0],
@@ -359,21 +422,10 @@ impl Metadata {
             windows_runtime_strings: pairs[29],
             exported_type_definitions: pairs[30],
         };
-        for (name, s) in [
-            ("string", header.string),
-            ("typeDefinitions", header.type_definitions),
-            ("methods", header.methods),
-            ("fields", header.fields),
-        ] {
-            if s.offset as u64 + s.size as u64 > bytes.len() as u64 {
-                return Err(format!("metadata section '{name}' out of bounds"));
-            }
-        }
-
         let image_defs = Self::read_images(&bytes, &header)?;
         let assembly_defs = Self::read_assemblies(&bytes, &header)?;
-        let type_defs = Self::read_type_defs(&bytes, &header, version)?;
-        let method_defs = Self::read_method_defs(&bytes, &header, version)?;
+        let type_defs = Self::read_type_defs(&bytes, &header)?;
+        let method_defs = Self::read_method_defs(&bytes, &header)?;
         let field_defs = Self::read_field_defs(&bytes, &header)?;
         let parameter_defs = Self::read_parameter_defs(&bytes, &header)?;
         let property_defs = Self::read_property_defs(&bytes, &header)?;
@@ -417,16 +469,16 @@ impl Metadata {
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.images.offset as usize + i * entry);
             out.push(ImageDef {
-                name_index: c.u32(),
-                assembly_index: c.i32(),
-                type_start: c.i32(),
-                type_count: c.u32(),
-                exported_type_start: c.i32(),
-                exported_type_count: c.u32(),
-                entry_point_index: c.i32(),
-                token: c.u32(),
-                custom_attribute_start: c.i32(),
-                custom_attribute_count: c.u32(),
+                name_index: c.u32()?,
+                assembly_index: c.i32()?,
+                type_start: c.i32()?,
+                type_count: c.u32()?,
+                exported_type_start: c.i32()?,
+                exported_type_count: c.u32()?,
+                entry_point_index: c.i32()?,
+                token: c.u32()?,
+                custom_attribute_start: c.i32()?,
+                custom_attribute_count: c.u32()?,
             });
         }
         Ok(out)
@@ -438,21 +490,21 @@ impl Metadata {
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.assemblies.offset as usize + i * entry);
-            let image_index = c.i32();
-            let token = c.u32();
-            let referenced_assembly_start = c.i32();
-            let referenced_assembly_count = c.i32();
+            let image_index = c.i32()?;
+            let token = c.u32()?;
+            let referenced_assembly_start = c.i32()?;
+            let referenced_assembly_count = c.i32()?;
             let name = AssemblyName {
-                name_index: c.u32(),
-                culture_index: c.u32(),
-                public_key_index: c.u32(),
-                hash_alg: c.u32(),
-                hash_len: c.i32(),
-                flags: c.u32(),
-                major: c.i32(),
-                minor: c.i32(),
-                build: c.i32(),
-                revision: c.i32(),
+                name_index: c.u32()?,
+                culture_index: c.u32()?,
+                public_key_index: c.u32()?,
+                hash_alg: c.u32()?,
+                hash_len: c.i32()?,
+                flags: c.u32()?,
+                major: c.i32()?,
+                minor: c.i32()?,
+                build: c.i32()?,
+                revision: c.i32()?,
             };
             out.push(AssemblyDef {
                 image_index,
@@ -465,61 +517,61 @@ impl Metadata {
         Ok(out)
     }
 
-    fn read_type_defs(bytes: &[u8], header: &Header, _version: i32) -> Result<Vec<TypeDef>, String> {
+    fn read_type_defs(bytes: &[u8], header: &Header) -> Result<Vec<TypeDef>, String> {
         let entry = 88usize;
         let count = header.type_definitions.size as usize / entry;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.type_definitions.offset as usize + i * entry);
             out.push(TypeDef {
-                name_index: c.u32(),
-                namespace_index: c.u32(),
-                byval_type_index: c.i32(),
-                declaring_type_index: c.i32(),
-                parent_index: c.i32(),
-                element_type_index: c.i32(),
-                generic_container_index: c.i32(),
-                flags: c.u32(),
-                field_start: c.i32(),
-                method_start: c.i32(),
-                event_start: c.i32(),
-                property_start: c.i32(),
-                nested_types_start: c.i32(),
-                interfaces_start: c.i32(),
-                vtable_start: c.i32(),
-                interface_offsets_start: c.i32(),
-                method_count: c.u16(),
-                property_count: c.u16(),
-                field_count: c.u16(),
-                event_count: c.u16(),
-                nested_type_count: c.u16(),
-                vtable_count: c.u16(),
-                interfaces_count: c.u16(),
-                interface_offsets_count: c.u16(),
-                bitfield: c.u32(),
-                token: c.u32(),
+                name_index: c.u32()?,
+                namespace_index: c.u32()?,
+                byval_type_index: c.i32()?,
+                declaring_type_index: c.i32()?,
+                parent_index: c.i32()?,
+                element_type_index: c.i32()?,
+                generic_container_index: c.i32()?,
+                flags: c.u32()?,
+                field_start: c.i32()?,
+                method_start: c.i32()?,
+                event_start: c.i32()?,
+                property_start: c.i32()?,
+                nested_types_start: c.i32()?,
+                interfaces_start: c.i32()?,
+                vtable_start: c.i32()?,
+                interface_offsets_start: c.i32()?,
+                method_count: c.u16()?,
+                property_count: c.u16()?,
+                field_count: c.u16()?,
+                event_count: c.u16()?,
+                nested_type_count: c.u16()?,
+                vtable_count: c.u16()?,
+                interfaces_count: c.u16()?,
+                interface_offsets_count: c.u16()?,
+                bitfield: c.u32()?,
+                token: c.u32()?,
             });
         }
         Ok(out)
     }
 
-    fn read_method_defs(bytes: &[u8], header: &Header, version: i32) -> Result<Vec<MethodDef>, String> {
-        let entry = if version >= 31 { 36 } else { 32 };
+    fn read_method_defs(bytes: &[u8], header: &Header) -> Result<Vec<MethodDef>, String> {
+        let entry = 36usize;
         let count = header.methods.size as usize / entry;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.methods.offset as usize + i * entry);
-            let name_index = c.u32();
-            let declaring_type = c.i32();
-            let return_type = c.i32();
-            let return_parameter_token = if version >= 31 { c.i32() } else { 0 };
-            let parameter_start = c.i32();
-            let generic_container_index = c.i32();
-            let token = c.u32();
-            let flags = c.u16();
-            let iflags = c.u16();
-            let slot = c.u16();
-            let parameter_count = c.u16();
+            let name_index = c.u32()?;
+            let declaring_type = c.i32()?;
+            let return_type = c.i32()?;
+            let return_parameter_token = c.i32()?;
+            let parameter_start = c.i32()?;
+            let generic_container_index = c.i32()?;
+            let token = c.u32()?;
+            let flags = c.u16()?;
+            let iflags = c.u16()?;
+            let slot = c.u16()?;
+            let parameter_count = c.u16()?;
             out.push(MethodDef {
                 name_index,
                 declaring_type,
@@ -544,9 +596,9 @@ impl Metadata {
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.fields.offset as usize + i * entry);
             out.push(FieldDef {
-                name_index: c.u32(),
-                type_index: c.i32(),
-                token: c.u32(),
+                name_index: c.u32()?,
+                type_index: c.i32()?,
+                token: c.u32()?,
             });
         }
         Ok(out)
@@ -559,9 +611,9 @@ impl Metadata {
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.parameters.offset as usize + i * entry);
             out.push(ParameterDef {
-                name_index: c.u32(),
-                token: c.u32(),
-                type_index: c.i32(),
+                name_index: c.u32()?,
+                token: c.u32()?,
+                type_index: c.i32()?,
             });
         }
         Ok(out)
@@ -574,11 +626,11 @@ impl Metadata {
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.properties.offset as usize + i * entry);
             out.push(PropertyDef {
-                name_index: c.u32(),
-                get: c.i32(),
-                set: c.i32(),
-                attrs: c.u32(),
-                token: c.u32(),
+                name_index: c.u32()?,
+                get: c.i32()?,
+                set: c.i32()?,
+                attrs: c.u32()?,
+                token: c.u32()?,
             });
         }
         Ok(out)
@@ -591,46 +643,52 @@ impl Metadata {
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.events.offset as usize + i * entry);
             out.push(EventDef {
-                name_index: c.u32(),
-                type_index: c.i32(),
-                add: c.i32(),
-                remove: c.i32(),
-                raise: c.i32(),
-                token: c.u32(),
+                name_index: c.u32()?,
+                type_index: c.i32()?,
+                add: c.i32()?,
+                remove: c.i32()?,
+                raise: c.i32()?,
+                token: c.u32()?,
             });
         }
         Ok(out)
     }
 
-    fn read_generic_containers(bytes: &[u8], header: &Header) -> Result<Vec<GenericContainer>, String> {
+    fn read_generic_containers(
+        bytes: &[u8],
+        header: &Header,
+    ) -> Result<Vec<GenericContainer>, String> {
         let entry = 16usize;
         let count = header.generic_containers.size as usize / entry;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.generic_containers.offset as usize + i * entry);
             out.push(GenericContainer {
-                owner_index: c.i32(),
-                type_argc: c.i32(),
-                is_method: c.i32(),
-                generic_parameter_start: c.i32(),
+                owner_index: c.i32()?,
+                type_argc: c.i32()?,
+                is_method: c.i32()?,
+                generic_parameter_start: c.i32()?,
             });
         }
         Ok(out)
     }
 
-    fn read_generic_parameters(bytes: &[u8], header: &Header) -> Result<Vec<GenericParameter>, String> {
+    fn read_generic_parameters(
+        bytes: &[u8],
+        header: &Header,
+    ) -> Result<Vec<GenericParameter>, String> {
         let entry = 16usize;
         let count = header.generic_parameters.size as usize / entry;
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
             let mut c = Cursor::new(bytes, header.generic_parameters.offset as usize + i * entry);
             out.push(GenericParameter {
-                owner_index: c.i32(),
-                name_index: c.u32(),
-                constraints_start: c.i16(),
-                constraints_count: c.i16(),
-                num: c.u16(),
-                flags: c.u16(),
+                owner_index: c.i32()?,
+                name_index: c.u32()?,
+                constraints_start: c.i16()?,
+                constraints_count: c.i16()?,
+                num: c.u16()?,
+                flags: c.u16()?,
             });
         }
         Ok(out)
@@ -659,7 +717,10 @@ impl Metadata {
         Ok(out)
     }
 
-    fn read_field_default_values(bytes: &[u8], header: &Header) -> Result<Vec<FieldDefaultValue>, String> {
+    fn read_field_default_values(
+        bytes: &[u8],
+        header: &Header,
+    ) -> Result<Vec<FieldDefaultValue>, String> {
         let entry = 12usize;
         let count = header.field_default_values.size as usize / entry;
         let mut out = Vec::with_capacity(count);
@@ -674,7 +735,10 @@ impl Metadata {
         Ok(out)
     }
 
-    fn read_parameter_default_values(bytes: &[u8], header: &Header) -> Result<Vec<ParameterDefaultValue>, String> {
+    fn read_parameter_default_values(
+        bytes: &[u8],
+        header: &Header,
+    ) -> Result<Vec<ParameterDefaultValue>, String> {
         let entry = 12usize;
         let count = header.parameter_default_values.size as usize / entry;
         let mut out = Vec::with_capacity(count);
@@ -689,7 +753,10 @@ impl Metadata {
         Ok(out)
     }
 
-    fn read_attribute_data_ranges(bytes: &[u8], header: &Header) -> Result<Vec<AttributeDataRange>, String> {
+    fn read_attribute_data_ranges(
+        bytes: &[u8],
+        header: &Header,
+    ) -> Result<Vec<AttributeDataRange>, String> {
         let entry = 8usize;
         let count = header.attribute_data_ranges.size as usize / entry;
         let mut out = Vec::with_capacity(count);
@@ -705,21 +772,23 @@ impl Metadata {
 
     /// Resolve a string table index to a NUL-terminated UTF-8 string.
     pub fn string(&self, index: u32) -> &str {
-        let start = self.header.string.offset as usize + index as usize;
-        let end_limit = (self.header.string.offset + self.header.string.size) as usize;
-        if start >= self.bytes.len() || start >= end_limit {
+        let Some(table) = self.header.string.data(&self.bytes) else {
             return "";
-        }
-        let slice = &self.bytes[start..end_limit.min(self.bytes.len())];
+        };
+        let Some(slice) = table.get(index as usize..) else {
+            return "";
+        };
         let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
         std::str::from_utf8(&slice[..end]).unwrap_or("")
     }
 
     pub fn string_literal(&self, index: usize) -> Option<&str> {
         let lit = self.string_literals.get(index)?;
-        let start = self.header.string_literal_data.offset as usize + lit.data_index as usize;
+        let data = self.header.string_literal_data.data(&self.bytes)?;
+        let start = usize::try_from(lit.data_index).ok()?;
         let end = start.checked_add(lit.length as usize)?;
-        self.bytes.get(start..end).and_then(|s| std::str::from_utf8(s).ok())
+        data.get(start..end)
+            .and_then(|s| std::str::from_utf8(s).ok())
     }
 
     /// Type name including namespace, e.g. `Assets.Api.Client.StatusView`.
@@ -758,10 +827,12 @@ impl Metadata {
     }
 
     pub fn image_of_type(&self, type_index: usize) -> Option<usize> {
-        let ti = type_index as i32;
-        self.image_defs
-            .iter()
-            .position(|img| ti >= img.type_start && ti < img.type_start + img.type_count as i32)
+        let ti = i64::try_from(type_index).ok()?;
+        self.image_defs.iter().position(|img| {
+            img.type_start >= 0
+                && ti >= i64::from(img.type_start)
+                && ti < i64::from(img.type_start) + i64::from(img.type_count)
+        })
     }
 
     pub fn image_name(&self, image_index: usize) -> &str {
@@ -774,7 +845,11 @@ impl Metadata {
     /// Resolve the nested type's outer chain, e.g. [`Outer`, `Inner`].
     pub fn declaring_chain(&self, type_index: usize) -> Vec<String> {
         let mut chain = Vec::new();
-        let mut cur = self.type_defs.get(type_index).map(|t| t.declaring_type_index).unwrap_or(-1);
+        let mut cur = self
+            .type_defs
+            .get(type_index)
+            .map(|t| t.declaring_type_index)
+            .unwrap_or(-1);
         let mut guard = 0;
         while cur >= 0 && guard < 64 {
             chain.push(self.type_short_name(cur as usize).to_string());
@@ -790,16 +865,20 @@ impl Metadata {
     }
 
     pub fn field_default_value(&self, field_index: usize) -> Option<FieldDefaultValue> {
+        let field_index = i32::try_from(field_index).ok()?;
         self.field_default_values
             .iter()
-            .find(|v| v.field_index == field_index as i32)
+            .find(|v| v.field_index == field_index)
             .copied()
     }
 
     pub fn default_value_data(&self, data_index: i32, len: usize) -> Option<&[u8]> {
-        let start = self.header.field_and_parameter_default_value_data.offset as usize
-            + data_index.max(0) as usize;
-        self.bytes.get(start..start + len)
+        let data = self
+            .header
+            .field_and_parameter_default_value_data
+            .data(&self.bytes)?;
+        let start = usize::try_from(data_index).ok()?;
+        data.get(start..start.checked_add(len)?)
     }
 
     pub fn generic_parameters_of(&self, container_index: i32) -> Vec<GenericParameter> {
@@ -810,7 +889,9 @@ impl Metadata {
             return Vec::new();
         };
         let start = container.generic_parameter_start.max(0) as usize;
-        let end = start + container.type_argc.max(0) as usize;
+        let Some(end) = start.checked_add(container.type_argc.max(0) as usize) else {
+            return Vec::new();
+        };
         self.generic_parameters
             .get(start..end.min(self.generic_parameters.len()))
             .map(|s| s.to_vec())
@@ -822,11 +903,203 @@ impl Metadata {
 mod tests {
     use super::*;
 
+    fn empty_v31() -> Vec<u8> {
+        let mut bytes = vec![0; HEADER_SIZE];
+        bytes[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&31i32.to_le_bytes());
+        bytes
+    }
+
+    fn set_section(bytes: &mut [u8], index: usize, offset: u32, size: u32) {
+        let at = 8 + index * 8;
+        bytes[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn add_section(bytes: &mut Vec<u8>, index: usize, data: &[u8]) -> usize {
+        let offset = bytes.len();
+        set_section(bytes, index, offset as u32, data.len() as u32);
+        bytes.extend_from_slice(data);
+        offset
+    }
+
     #[test]
     fn rejects_garbage() {
         match Metadata::from_bytes(vec![0u8; 64]) {
             Ok(_) => panic!("garbage metadata accepted"),
             Err(err) => assert!(err.contains("magic")),
         }
+    }
+
+    #[test]
+    fn accepts_complete_v31_header_with_empty_sections() {
+        let mut bytes = empty_v31();
+        for i in 0..SECTION_LAYOUT.len() {
+            set_section(&mut bytes, i, HEADER_SIZE as u32, 0);
+        }
+        let metadata = Metadata::from_bytes(bytes).unwrap();
+        assert_eq!(metadata.version, 31);
+        assert!(metadata.image_defs.is_empty());
+        assert!(metadata.method_defs.is_empty());
+        assert_eq!(metadata.string(0), "");
+    }
+
+    #[test]
+    fn reads_complete_v31_record_sections() {
+        let mut bytes = empty_v31();
+        let mut method_offset = 0;
+        for (i, &(_, stride)) in SECTION_LAYOUT.iter().enumerate() {
+            let offset = add_section(&mut bytes, i, &vec![0; stride as usize * 2]);
+            if i == 5 {
+                method_offset = offset;
+            }
+        }
+        bytes[method_offset + 36 + 12..method_offset + 36 + 16]
+            .copy_from_slice(&0x1234i32.to_le_bytes());
+        let metadata = Metadata::from_bytes(bytes).unwrap();
+        assert_eq!(metadata.image_defs.len(), 2);
+        assert_eq!(metadata.assembly_defs.len(), 2);
+        assert_eq!(metadata.type_defs.len(), 2);
+        assert_eq!(metadata.method_defs.len(), 2);
+        assert_eq!(metadata.method_defs[1].return_parameter_token, 0x1234);
+        assert_eq!(metadata.field_defs.len(), 2);
+        assert_eq!(metadata.parameter_defs.len(), 2);
+        assert_eq!(metadata.property_defs.len(), 2);
+        assert_eq!(metadata.event_defs.len(), 2);
+        assert_eq!(metadata.generic_containers.len(), 2);
+        assert_eq!(metadata.generic_parameters.len(), 2);
+        assert_eq!(metadata.interface_indices.len(), 2);
+        assert_eq!(metadata.nested_type_indices.len(), 2);
+        assert_eq!(metadata.string_literals.len(), 2);
+        assert_eq!(metadata.field_default_values.len(), 2);
+        assert_eq!(metadata.parameter_default_values.len(), 2);
+        assert_eq!(metadata.attribute_data_ranges.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unvalidated_metadata_versions() {
+        for version in [-1i32, 24, 27, 28, 29, 30, 32, i32::MAX] {
+            let mut bytes = empty_v31();
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            let err = Metadata::from_bytes(bytes).err().unwrap();
+            assert!(
+                err.contains(&format!(
+                    "detected metadata v{version}; this parser supports v31"
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_every_truncated_header() {
+        let bytes = empty_v31();
+        for len in 0..HEADER_SIZE {
+            assert!(
+                Metadata::from_bytes(bytes[..len].to_vec()).is_err(),
+                "length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_images_without_panicking() {
+        let mut bytes = empty_v31();
+        set_section(&mut bytes, 20, 256, 40);
+        let err = Metadata::from_bytes(bytes).err().unwrap();
+        assert!(err.contains("'images' out of bounds"), "{err}");
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_ranges_for_every_section() {
+        for (i, &(name, stride)) in SECTION_LAYOUT.iter().enumerate() {
+            for (offset, size) in [(HEADER_SIZE as u32, stride), (HEADER_SIZE as u32 + 1, 0)] {
+                let mut bytes = empty_v31();
+                set_section(&mut bytes, i, offset, size);
+                let err = Metadata::from_bytes(bytes).err().unwrap();
+                assert!(err.contains(name) && err.contains("out of bounds"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_overflowing_section_ranges() {
+        for (i, &(name, stride)) in SECTION_LAYOUT.iter().enumerate() {
+            let mut bytes = empty_v31();
+            set_section(&mut bytes, i, u32::MAX - stride + 1, stride);
+            let err = Metadata::from_bytes(bytes).err().unwrap();
+            assert!(err.contains(name) && err.contains("overflows"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_partial_records_for_every_fixed_record_section() {
+        for (i, &(name, stride)) in SECTION_LAYOUT.iter().enumerate() {
+            if stride == 1 {
+                continue;
+            }
+            for size in [stride - 1, stride + 1] {
+                let mut bytes = empty_v31();
+                add_section(&mut bytes, i, &vec![0; size as usize]);
+                let err = Metadata::from_bytes(bytes).err().unwrap();
+                assert!(err.contains(name) && err.contains("not divisible"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_sections_overlapping_the_header() {
+        let mut bytes = empty_v31();
+        set_section(&mut bytes, 0, 8, 8);
+        let err = Metadata::from_bytes(bytes).err().unwrap();
+        assert!(err.contains("overlaps the header"), "{err}");
+    }
+
+    #[test]
+    fn data_access_stays_within_its_section() {
+        let mut bytes = empty_v31();
+        let mut literal = Vec::new();
+        literal.extend_from_slice(&3u32.to_le_bytes());
+        literal.extend_from_slice(&0i32.to_le_bytes());
+        add_section(&mut bytes, 0, &literal);
+        add_section(&mut bytes, 1, b"lit");
+        add_section(&mut bytes, 8, &[1, 2]);
+        add_section(&mut bytes, 2, b"name\0");
+        let mut metadata = Metadata::from_bytes(bytes).unwrap();
+        assert_eq!(metadata.string(0), "name");
+        assert_eq!(metadata.string(u32::MAX), "");
+        assert_eq!(metadata.string_literal(0), Some("lit"));
+        assert_eq!(metadata.default_value_data(0, 2), Some(&[1, 2][..]));
+        assert_eq!(metadata.default_value_data(1, 2), None);
+        assert_eq!(metadata.default_value_data(-1, 1), None);
+        assert_eq!(metadata.default_value_data(1, usize::MAX), None);
+        metadata.string_literals[0].length = 4;
+        assert_eq!(metadata.string_literal(0), None);
+        metadata.string_literals[0].length = 1;
+        metadata.string_literals[0].data_index = -1;
+        assert_eq!(metadata.string_literal(0), None);
+        metadata.header.string.offset = u32::MAX;
+        assert_eq!(metadata.string(1), "");
+    }
+
+    #[test]
+    fn image_lookup_handles_large_ranges_without_overflow() {
+        let mut bytes = empty_v31();
+        let mut image = vec![0; 40];
+        image[8..12].copy_from_slice(&i32::MAX.to_le_bytes());
+        image[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        add_section(&mut bytes, 20, &image);
+        let metadata = Metadata::from_bytes(bytes).unwrap();
+        assert_eq!(metadata.image_of_type(i32::MAX as usize), Some(0));
+        assert_eq!(metadata.image_of_type(usize::MAX), None);
+    }
+
+    #[test]
+    fn primitive_reads_and_cursors_fail_on_bad_offsets() {
+        assert!(read_u32_at(&[], usize::MAX).is_err());
+        assert!(read_u16_at(&[], usize::MAX).is_err());
+        assert!(Cursor::new(&[], usize::MAX).u32().is_err());
+        assert!(Cursor::new(&[], usize::MAX).u16().is_err());
+        assert!(Cursor::new(&[0; 3], 0).u32().is_err());
     }
 }
