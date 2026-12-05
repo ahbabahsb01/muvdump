@@ -1,8 +1,13 @@
 [package]
 name = "muvdump"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Pure-Rust IL2CPP auto-dumper and SDK generator: locate, verify DLL+metadata pair, watch for game updates, diff builds, and emit offsets.cs / offsets.hpp / schema.json / dump.cs."
+license = "MIT"
+repository = "https://github.com/ahbabahsb01-bot/muvdump"
+readme = "README.md"
+keywords = ["il2cpp", "dumper", "unity", "reverse-engineering"]
+categories = ["development-tools"]
 
 [dependencies]
 

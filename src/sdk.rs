@@ -387,6 +387,12 @@ fn write_schema_json(
     Ok((method_total, size as usize))
 }
 
+pub fn write_schema_json_only(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<(), String> {
+    let rows = collect(meta, registry);
+    write_schema_json(meta, registry, &rows, path)?;
+    Ok(())
+}
+
 pub fn write_sdk(
     meta: &Metadata,
     registry: &TypeRegistry,

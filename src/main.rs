@@ -29,6 +29,7 @@ USAGE:
   muvdump find    <addr>               reverse-lookup a method by RVA/VA
   muvdump verify  [options]            check the DLL+metadata pair (exit 0/1, --json)
   muvdump hooks   [--only A,B] [options]  Harmony-ready method RVA list
+  muvdump dummydll [--compile]            C# reference project (optionally build with dotnet)
   muvdump schema-diff <old.json> <new.json>   offline diff of two schema.json
   muvdump watch   [options]            watch the game files; auto-regenerate on change
   muvdump diff    --old <DIR> --new <DIR>   compare two game builds
@@ -47,6 +48,7 @@ OPTIONS:
   --interval <SEC> watch: poll interval in seconds (default 5)
   --once           watch: run one pass then exit
   --latest-only    watch: overwrite out/sdk instead of one folder per build
+  --compile        dummydll: build the C# project with dotnet
   --no-reg         metadata only (skip binary, no offsets/RVAs)
   --no-color       disable colored output
 
@@ -74,6 +76,7 @@ struct Opts {
     interval: u64,
     once: bool,
     latest_only: bool,
+    compile: bool,
     full: bool,
     json: bool,
     only: Vec<String>,
@@ -133,6 +136,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--once" => o.once = true,
             "--latest-only" => o.latest_only = true,
+            "--compile" => o.compile = true,
             "--full" => o.full = true,
             "--json" => o.json = true,
             "--only" => {
@@ -257,7 +261,7 @@ fn run_once(opts: Opts) -> Result<(), String> {
             let registry = TypeRegistry::build(&meta, regs.as_ref());
             return search(&meta, &registry, &opts.query.join(" "));
         }
-        "dump" | "sdk" | "auto" | "strings" | "addresses" | "cs" | "re" | "find" | "hooks" => {}
+        "dump" | "sdk" | "auto" | "strings" | "addresses" | "cs" | "re" | "find" | "hooks" | "dummydll" => {}
         other => return Err(format!("unknown command '{other}'")),
     }
 
@@ -378,6 +382,20 @@ fn run_once(opts: Opts) -> Result<(), String> {
             ui::kv("hooks.cs", &format!("{cs} B"));
             ui::kv("hooks.h", &format!("{h} B"));
             ui::kv("hooks.json", &format!("{js} B"));
+        }
+        "dummydll" => {
+            let dir = opts.out.join("dummydll");
+            ui::step("writing DummyDll builder");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            sdk::write_schema_json_only(&meta, &registry, &dir.join("schema.json"))?;
+            muvdump::export::write_dummydll_builder(&dir)?;
+            ui::ok(format!("builder + schema.json -> {}", dir.display()));
+            if opts.compile {
+                ui::step("building DummyDll (dotnet + Mono.Cecil)");
+                compile_dummydll(&dir);
+            } else {
+                ui::info("run with --compile to build (needs .NET SDK + NuGet)");
+            }
         }
         "re" => {
             let regs = regs_holder.as_ref().ok_or("re needs the binary (not --no-reg)")?;
@@ -695,4 +713,52 @@ fn run_schema_diff(opts: Opts) -> Result<(), String> {
     let text = diff::schema_diff(&oj, &nj, &opts.only);
     print!("{text}");
     Ok(())
+}
+
+fn compile_dummydll(dir: &Path) {
+    use std::process::Command;
+    let dotnet = if Path::new(r"C:\Program Files\dotnet\dotnet.exe").is_file() {
+        PathBuf::from(r"C:\Program Files\dotnet\dotnet.exe")
+    } else {
+        PathBuf::from("dotnet")
+    };
+    let build = dir.join("build");
+    let output = Command::new(&dotnet)
+        .arg("run")
+        .arg("--project")
+        .arg(&build)
+        .args(["-c", "Release", "--"])
+        .arg(dir)
+        .output();
+    match output {
+        Ok(o) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            if o.status.success() {
+                let dlls = std::fs::read_dir(dir.join("DummyDll"))
+                    .map(|it| {
+                        it.flatten()
+                            .filter(|e| e.path().extension().map(|x| x == "dll").unwrap_or(false))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                ui::ok(format!(
+                    "{dlls} assemblies -> {}",
+                    dir.join("DummyDll").display()
+                ));
+                for line in combined.lines().filter(|l| l.starts_with("muvdump:")).take(1) {
+                    println!("    {line}");
+                }
+            } else {
+                ui::fail("dotnet run failed");
+                for line in combined.lines().filter(|l| !l.trim().is_empty()).rev().take(6) {
+                    println!("    {line}");
+                }
+            }
+        }
+        Err(e) => ui::fail(format!("could not run dotnet: {e}")),
+    }
 }

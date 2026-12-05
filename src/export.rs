@@ -872,3 +872,212 @@ print("muvdump: created %d structures" % count)
     std::fs::write(path, script).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+
+/// Write a csproj that compiles all `.cs` in `dir` into one assembly.
+pub fn write_csproj(dir: &Path, name: &str) -> Result<(), String> {
+    let csproj = format!(
+        r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>{name}</AssemblyName>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <NoWarn>CS0108;CS0114;CS0169;CS0649;CS1591;CS8981;CS0219;CS0067;CS0162;CS0414</NoWarn>
+  </PropertyGroup>
+</Project>
+"#
+    );
+    let path = dir.join("DummyDll.csproj");
+    std::fs::write(&path, csproj).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+// -------------------------------------------------------- DummyDll builder ---
+//
+// Writes a small C# project that uses Mono.Cecil to emit one loadable .NET
+// assembly per game image from `schema.json`. This produces a real DummyDll
+// (no C# compiler needed on the dumped types).
+
+const DUMMYDLL_CSPROJ: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>muvdump-dummydll</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Mono.Cecil" Version="0.11.6" />
+  </ItemGroup>
+</Project>
+"#;
+
+const DUMMYDLL_PROGRAM: &str = r#"using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+class MuvDummy
+{
+    static void Main(string[] args)
+    {
+        string root = args.Length > 0 ? args[0] : Directory.GetCurrentDirectory();
+        string schemaPath = Path.Combine(root, "schema.json");
+        string outDir = Path.Combine(root, "DummyDll");
+        Directory.CreateDirectory(outDir);
+
+        using var doc = JsonDocument.Parse(File.ReadAllText(schemaPath));
+        var classes = doc.RootElement.GetProperty("classes");
+
+        var byImage = new Dictionary<string, List<JsonElement>>();
+        foreach (var c in classes.EnumerateArray())
+        {
+            string img = c.TryGetProperty("image", out var im) ? (im.GetString() ?? "") : "";
+            if (img.Length == 0) img = "Unknown.dll";
+            if (!byImage.TryGetValue(img, out var list)) { list = new List<JsonElement>(); byImage[img] = list; }
+            list.Add(c.Clone());
+        }
+
+        int ok = 0, skipped = 0;
+        foreach (var kv in byImage)
+        {
+            string nm = Path.GetFileNameWithoutExtension(kv.Key);
+            if (IsBcl(nm)) { skipped++; continue; }
+            try { BuildImage(kv.Key, kv.Value, outDir); ok++; }
+            catch (Exception e) { Console.Error.WriteLine("failed " + kv.Key + ": " + e.Message); }
+        }
+
+        int verified = 0, bad = 0;
+        foreach (var f in Directory.GetFiles(outDir, "*.dll"))
+        {
+            try { using var a = AssemblyDefinition.ReadAssembly(f); verified++; }
+            catch { bad++; Console.Error.WriteLine("verify failed " + f); }
+        }
+        Console.WriteLine("muvdump: wrote " + ok + " assemblies (skipped " + skipped + " BCL), verified " + verified + " (" + bad + " bad) -> " + outDir);
+    }
+
+    static bool IsBcl(string n)
+    {
+        return n == "mscorlib" || n == "netstandard" || n == "System"
+            || n.StartsWith("System.") || n.StartsWith("Mono.");
+    }
+
+    static void BuildImage(string image, List<JsonElement> classes, string outDir)
+    {
+        string asmName = Path.GetFileNameWithoutExtension(image);
+        if (asmName.Length == 0) asmName = "Unknown";
+        var asm = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition(asmName, new Version(0, 0, 0, 0)), asmName, ModuleKind.Dll);
+        var module = asm.MainModule;
+
+        var notImpl = module.ImportReference(
+            typeof(NotImplementedException).GetConstructor(Type.EmptyTypes));
+        var invalidOp = module.ImportReference(
+            typeof(InvalidOperationException).GetConstructor(Type.EmptyTypes));
+        var seen = new HashSet<string>();
+
+        foreach (var c in classes)
+        {
+            string full = c.TryGetProperty("fullName", out var fn) ? (fn.GetString() ?? "") : "";
+            if (full.Length == 0) full = c.GetProperty("name").GetString() ?? "";
+            string kind = c.TryGetProperty("kind", out var k) ? (k.GetString() ?? "class") : "class";
+
+            string ns = "", name = full;
+            int dot = full.LastIndexOf('.');
+            if (dot >= 0) { ns = full.Substring(0, dot); name = full.Substring(dot + 1); }
+            name = Sanitize(name);
+            ns = ns.Replace('<', '_').Replace('>', '_').Replace('`', '_');
+
+            string key = ns + "." + name;
+            if (!seen.Add(key)) continue;
+
+            var attrs = TypeAttributes.Public | TypeAttributes.BeforeFieldInit;
+            TypeReference baseType = module.TypeSystem.Object;
+            if (kind == "struct") { baseType = module.ImportReference(typeof(System.ValueType)); attrs |= TypeAttributes.SequentialLayout; }
+            else if (kind == "enum") { baseType = module.ImportReference(typeof(System.Enum)); }
+
+            var td = new TypeDefinition(ns, name, attrs, baseType);
+            module.Types.Add(td);
+
+            if (kind == "enum")
+            {
+                td.Fields.Add(new FieldDefinition("value__", FieldAttributes.Public | FieldAttributes.SpecialName | FieldAttributes.RTSpecialName, module.TypeSystem.Int32));
+                if (c.TryGetProperty("fields", out var ef))
+                    foreach (var f in ef.EnumerateArray())
+                    {
+                        string fnm = f.GetProperty("name").GetString() ?? "";
+                        if (fnm == "value__") continue;
+                        var lf = new FieldDefinition(Sanitize(fnm), FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault, td);
+                        lf.Constant = 0;
+                        td.Fields.Add(lf);
+                    }
+                continue;
+            }
+
+            if (c.TryGetProperty("fields", out var flds))
+                foreach (var f in flds.EnumerateArray())
+                {
+                    string fnm = Sanitize(f.GetProperty("name").GetString() ?? "");
+                    bool stat = f.TryGetProperty("static", out var st) && st.GetBoolean();
+                    var fa = FieldAttributes.Public | (stat ? FieldAttributes.Static : (FieldAttributes)0);
+                    td.Fields.Add(new FieldDefinition(fnm, fa, module.TypeSystem.Object));
+                }
+
+            if (c.TryGetProperty("methods", out var ms))
+                foreach (var m in ms.EnumerateArray())
+                {
+                    string mn = Sanitize(m.GetProperty("name").GetString() ?? "");
+                    var md = new MethodDefinition(mn, MethodAttributes.Public | MethodAttributes.HideBySig, module.TypeSystem.Void);
+                    td.Methods.Add(md);
+                    var il = md.Body.GetILProcessor();
+                    if (mn == "Finalize")
+                    {
+                        il.Emit(OpCodes.Nop);
+                        il.Emit(OpCodes.Ret);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Newobj, notImpl);
+                        il.Emit(OpCodes.Throw);
+                    }
+                }
+
+            if (c.TryGetProperty("properties", out var ps))
+                foreach (var p in ps.EnumerateArray())
+                {
+                    string pn = Sanitize(p.GetProperty("name").GetString() ?? "");
+                    var prop = new PropertyDefinition(pn, PropertyAttributes.None, module.TypeSystem.Object);
+                    td.Properties.Add(prop);
+                }
+        }
+
+        asm.Write(Path.Combine(outDir, Sanitize(asmName) + ".dll"));
+    }
+
+    static string Sanitize(string s)
+    {
+        var sb = new StringBuilder();
+        foreach (var ch in s)
+            sb.Append(char.IsLetterOrDigit(ch) ? ch : '_');
+        if (sb.Length == 0) sb.Append('_');
+        if (char.IsDigit(sb[0])) sb.Insert(0, '_');
+        return sb.ToString();
+    }
+}
+"#;
+
+/// Write the Cecil-based DummyDll builder project (and its csproj) into `dir`.
+pub fn write_dummydll_builder(dir: &Path) -> Result<(), String> {
+    let build = dir.join("build");
+    std::fs::create_dir_all(&build).map_err(|e| format!("create {}: {e}", build.display()))?;
+    std::fs::write(build.join("build.csproj"), DUMMYDLL_CSPROJ)
+        .map_err(|e| format!("write csproj: {e}"))?;
+    std::fs::write(build.join("Program.cs"), DUMMYDLL_PROGRAM)
+        .map_err(|e| format!("write Program.cs: {e}"))?;
+    Ok(())
+}

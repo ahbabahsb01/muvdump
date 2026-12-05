@@ -1,5 +1,15 @@
 # muvdump
 
+<p align="center">
+  <img src="assets/logo.svg" width="128" height="128" alt="muvdump logo">
+</p>
+
+<p align="center">
+  <a href="https://github.com/ahbabahsb01-bot/muvdump/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/ahbabahsb01-bot/muvdump"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/github/license/ahbabahsb01-bot/muvdump"></a>
+  <a href="https://github.com/ahbabahsb01-bot/muvdump/actions/workflows/ci.yml"><img alt="ci" src="https://github.com/ahbabahsb01-bot/muvdump/actions/workflows/ci.yml/badge.svg"></a>
+</p>
+
 IL2CPP auto-dumper and SDK generator. Pure Rust, no external crates, no .NET
 runtime. Works with a `global-metadata.dat` (v27-31) + `GameAssembly.dll`
 (PE32+ / x64) pair.
@@ -45,6 +55,7 @@ folder is remembered in `%APPDATA%\muvdump\config.json`.
 | `addresses` | write `addresses.json` + `addresses.h` (`Type::Method -> RVA/VA`) |
 | `cs` | write C# stub SDK (`out/cs/<Image>.cs`) |
 | `re` | write RE export (`script.json`, `ida.py`, `ghidra.py`, `ghidra_struct.py`, `il2cpp.h`) |
+| `dummydll [--compile]` | real .NET DummyDll: one loadable assembly per image (built with Mono.Cecil) |
 | `find <addr>` | reverse-lookup a method by RVA/VA |
 | `verify` | check the DLL+metadata pair; exit 0/1, `--json` |
 | `hooks [--only A,B]` | Harmony-ready method RVA list (`hooks.cs`/`hooks.h`/`hooks.json`) |
@@ -55,7 +66,8 @@ folder is remembered in `%APPDATA%\muvdump\config.json`.
 
 Options: `--game`, `--meta`, `--asm`, `--out`, `--full`, `--only <A,B>`,
 `--json`, `--old`, `--new`, `--interval <sec>` (watch), `--once` (watch single
-pass), `--latest-only` (watch overwrite), `--no-reg`, `--no-color`.
+pass), `--latest-only` (watch overwrite), `--compile` (dummydll),
+`--no-reg`, `--no-color`.
 
 ## Auto-update / watch
 
@@ -143,6 +155,22 @@ Offsets are for the **backing fields** IL2CPP stores (`<CurrentHp>k__BackingFiel
 = `0x10`); the property name is `CurrentHp`. Type identifiers are disambiguated
 by namespace + declaring chain, so the offsets files always compile.
 
+## DummyDll
+
+`dummydll` writes a real .NET reference assembly set (one DLL per game image)
+that dnSpy / ILSpy / `Assembly.LoadFrom` can open, with types, fields, methods
+and properties. It works by generating a small C# project that drives
+Mono.Cecil from `schema.json` - no C# source compilation of the dumped types.
+
+```powershell
+.\.muvdump\run.ps1 dummydll                 # writes out\dummydll\ (schema.json + build\)
+.\.muvdump\run.ps1 dummydll --compile       # also builds out\dummydll\DummyDll\*.dll
+```
+
+`--compile` needs a .NET SDK and NuGet access (restores Mono.Cecil on first run).
+BCL images (`mscorlib`, `System.*`, `Mono.*`) are skipped; the real ones already
+exist. Every written assembly is read back to verify it is valid.
+
 ## CI / release
 
 `.github/workflows/ci.yml` builds and tests on every push/PR.
@@ -172,6 +200,8 @@ Release on every `v*` tag push.
   `PawnReceivedDamageEvent` `Pawn 0x18 / HpDamageAmount 0x20 / Flags 0x28 / SourcePawn 0x38`.
 - `schema.json` parses; offsets files have no duplicate type names.
 - Diff detects shifted method RVAs (e.g. `get_CurrentHp 0x85F8D0 -> 0x8608D0`).
+- `dummydll --compile` emits 137 loadable assemblies (Cecil write-back verified);
+  the CLR loads them (`Api.dll`: 2637 types; `StatusView` : `Object`, 15 fields).
 
 ## Limits
 
