@@ -1,0 +1,11 @@
+[package]
+name = "muvdump"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust IL2CPP dumper (metadata + PE registration discovery + dump.cs-style output) for the Muv Luv Girls Garden X build."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
