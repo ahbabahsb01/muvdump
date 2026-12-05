@@ -21,15 +21,20 @@ folder is remembered in `%APPDATA%\muvdump\config.json`.
 | Command | What it does |
 |---|---|
 | `auto` | locate, verify the DLL+metadata pair, write the SDK |
-| `sdk` | write the SDK (no locate chatter) |
+| `sdk` | write the SDK (`--full` also writes strings, addresses, C# stubs, RE export) |
 | `dump` | only `dump.cs` |
 | `search <query>` | find a type / field / method with offset or RVA |
 | `info` | metadata summary |
+| `strings` | write `stringliterals.json` |
+| `addresses` | write `addresses.json` + `addresses.h` (`Type::Method -> RVA/VA`) |
+| `cs` | write C# stub SDK (`out/cs/<Image>.cs`) |
+| `re` | write RE export (`script.json`, `ida.py`, `ghidra.py`, `il2cpp.h`) |
+| `find <addr>` | reverse-lookup a method by RVA/VA |
 | `watch` | poll the game files; regenerate the SDK automatically when the game updates |
 | `diff --old <DIR> --new <DIR>` | compare two game builds |
 | `--version` | print the tool version |
 
-Options: `--game`, `--meta`, `--asm`, `--out`, `--old`, `--new`,
+Options: `--game`, `--meta`, `--asm`, `--out`, `--full`, `--old`, `--new`,
 `--interval <sec>` (watch), `--once` (watch single pass), `--no-reg`, `--no-color`.
 
 ## Auto-update / watch
@@ -52,13 +57,36 @@ belongs to which game build.
 ```
 
 Reports added/removed types, changed field offsets and shifted method RVAs, and
-writes a `diff-<old>_<new>.txt` report. Example (11-26 build vs 12-02 build):
+writes a `diff-<old>_<new>.txt` report. Compiler-generated names (`<>c`, `d__`,
+`DisplayClass`) are split out so the real signal stands out, and field changes
+are also printed as suggested constant updates. Example (11-26 vs 12-02 build):
 
 ```
-types: 36553 -> 36560 (+311 / -302)
+types: 36553 -> 36560   real +4 / -0   (generated +307 / -302)
 field offsets changed: 167   fields +41 / -35
 method RVAs changed: 182221   methods +70 / -72
+
+[+] real types added (4):
+    + Assets.Api.Client.CircleBattleRewardStatus
+    + Assets.Api.Client.CircleBattleRewardStatusResult
+    ...
 ```
+
+## Extra exports
+
+| Command | Output |
+|---|---|
+| `strings` | `stringliterals.json` (every string literal). |
+| `addresses` | `addresses.json` + `addresses.h` (`Type::Method -> RVA/VA`, for hooking). |
+| `cs` | `cs/<Image>.cs` C# reference stubs (namespaces, classes, fields, properties, methods). |
+| `re` | `re/script.json` (method VA -> name), `re/ida.py`, `re/ghidra.py`, `re/il2cpp.h` (struct layouts). |
+| `find <addr>` | lists the method(s) at an RVA/VA. |
+
+`muvdump sdk --full` writes all of the above next to the standard SDK files.
+The `ida.py` / `ghidra.py` scripts read `script.json` and rename functions in
+IDA/Ghidra. The C# stubs are reference output (namespaces + nested types are
+preserved and identifiers sanitized, but they are not guaranteed to compile
+as-is).
 
 ## SDK output (`out\sdk\`)
 
@@ -85,6 +113,7 @@ by namespace + declaring chain, so the offsets files always compile.
 | Discovery | `src/registrations.rs` finds `Il2CppCodeRegistration` and `Il2CppMetadataRegistration` by structural signatures, then decodes methods, types, field offsets, type sizes, generic instances. |
 | Types | `src/types.rs` decodes `Il2CppType`, renders C# names incl. generics, resolves offsets and default values. |
 | SDK / build info | `src/sdk.rs`, `src/buildinfo.rs`. |
+| Extra exports | `src/export.rs` (strings, addresses, C# stubs, RE export, find). |
 | Diff | `src/diff.rs` compares two registries. |
 | Hashing | `src/hash.rs` (SHA-256, pure std). |
 

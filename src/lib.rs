@@ -1,6 +1,7 @@
 pub mod buildinfo;
 pub mod config;
 pub mod diff;
+pub mod export;
 pub mod hash;
 pub mod locate;
 pub mod metadata;

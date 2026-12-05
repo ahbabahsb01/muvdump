@@ -326,6 +326,44 @@ impl<'a> TypeRegistry<'a> {
         }
     }
 
+    /// Resolve a type-def's declaring (outer) type-def index. In metadata
+    /// `declaringTypeIndex` is an index into the `types` array; fall back to
+    /// treating it as a type-def index when that resolves instead.
+    pub fn declaring_type_def(&self, ti: usize) -> Option<usize> {
+        let td = self.meta.type_defs.get(ti)?;
+        let raw = td.declaring_type_index;
+        if raw < 0 {
+            return None;
+        }
+        if let Some(t) = self.type_at(raw) {
+            if let Some(outer) = self.class_index_of(&t) {
+                return Some(outer);
+            }
+        }
+        if (raw as usize) < self.meta.type_defs.len() {
+            Some(raw as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Outer-first chain of declaring type short names, e.g. [`Outer`, `Inner`].
+    pub fn type_chain(&self, ti: usize) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut cur = self.declaring_type_def(ti);
+        let mut guard = 0;
+        while let Some(outer) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            chain.push(self.meta.type_short_name(outer).to_string());
+            cur = self.declaring_type_def(outer);
+        }
+        chain.reverse();
+        chain
+    }
+
     /// Walk the parent chain of a class type-def collecting field indices,
     /// outer-most base first, and return [(type_index, field_index)] pairs.
     pub fn field_chain(&self, type_index: usize) -> Vec<(usize, usize)> {

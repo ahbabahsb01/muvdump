@@ -21,6 +21,10 @@ pub struct DiffReport {
     pub types_new: usize,
     pub types_added: Vec<String>,
     pub types_removed: Vec<String>,
+    pub real_added: Vec<String>,
+    pub real_removed: Vec<String>,
+    pub generated_added: usize,
+    pub generated_removed: usize,
     pub field_changes: Vec<FieldChange>,
     pub fields_added: usize,
     pub fields_removed: usize,
@@ -28,6 +32,18 @@ pub struct DiffReport {
     pub method_rva_samples: Vec<String>,
     pub methods_added: usize,
     pub methods_removed: usize,
+}
+
+/// Compiler-generated names (lambdas, iterators, display classes, anonymous
+/// types) churn between builds because their indices shift; they are noise in
+/// a build diff.
+pub fn is_generated(name: &str) -> bool {
+    name.contains('<')
+        || name.contains('>')
+        || name.starts_with("__")
+        || name.contains("DisplayClass")
+        || name.contains("AnonymousType")
+        || name.contains("__c")
 }
 
 fn type_index_map(meta: &Metadata) -> HashMap<String, usize> {
@@ -103,6 +119,10 @@ pub fn diff(
         .collect();
     types_added.sort();
     types_removed.sort();
+    let real_added: Vec<String> = types_added.iter().filter(|n| !is_generated(n)).cloned().collect();
+    let real_removed: Vec<String> = types_removed.iter().filter(|n| !is_generated(n)).cloned().collect();
+    let generated_added = types_added.len() - real_added.len();
+    let generated_removed = types_removed.len() - real_removed.len();
 
     let mut field_changes = Vec::new();
     let mut fields_added = 0usize;
@@ -174,6 +194,10 @@ pub fn diff(
         types_new: meta_b.type_defs.len(),
         types_added,
         types_removed,
+        real_added,
+        real_removed,
+        generated_added,
+        generated_removed,
         field_changes,
         fields_added,
         fields_removed,
@@ -191,11 +215,13 @@ impl DiffReport {
         let _ = writeln!(s, "diff {}\n  -> {}", self.label_old, self.label_new);
         let _ = writeln!(
             s,
-            "types: {} -> {} (+{} / -{})",
+            "types: {} -> {}   real +{} / -{}   (generated +{} / -{})",
             self.types_old,
             self.types_new,
-            self.types_added.len(),
-            self.types_removed.len()
+            self.real_added.len(),
+            self.real_removed.len(),
+            self.generated_added,
+            self.generated_removed
         );
         let _ = writeln!(
             s,
@@ -210,16 +236,22 @@ impl DiffReport {
             self.method_rva_changes, self.methods_added, self.methods_removed
         );
 
-        if !self.types_added.is_empty() {
-            let _ = writeln!(s, "\n[+] types added ({}):", self.types_added.len());
-            for t in self.types_added.iter().take(max_rows) {
+        if !self.real_added.is_empty() {
+            let _ = writeln!(s, "\n[+] real types added ({}):", self.real_added.len());
+            for t in self.real_added.iter().take(max_rows) {
                 let _ = writeln!(s, "    + {t}");
             }
+            if self.real_added.len() > max_rows {
+                let _ = writeln!(s, "    ... {} more", self.real_added.len() - max_rows);
+            }
         }
-        if !self.types_removed.is_empty() {
-            let _ = writeln!(s, "\n[-] types removed ({}):", self.types_removed.len());
-            for t in self.types_removed.iter().take(max_rows) {
+        if !self.real_removed.is_empty() {
+            let _ = writeln!(s, "\n[-] real types removed ({}):", self.real_removed.len());
+            for t in self.real_removed.iter().take(max_rows) {
                 let _ = writeln!(s, "    - {t}");
+            }
+            if self.real_removed.len() > max_rows {
+                let _ = writeln!(s, "    ... {} more", self.real_removed.len() - max_rows);
             }
         }
         if !self.field_changes.is_empty() {
@@ -233,6 +265,16 @@ impl DiffReport {
                     s,
                     "    {}.{}: 0x{:X} -> 0x{:X}",
                     c.ty, c.field, c.old, c.new
+                );
+            }
+            let _ = writeln!(s, "\n[=] suggested constant updates:");
+            for c in self.field_changes.iter().take(max_rows) {
+                let _ = writeln!(
+                    s,
+                    "    {}_{} = 0x{:X};",
+                    c.ty.replace('.', "_"),
+                    c.field.replace('.', "_").replace('<', "").replace('>', ""),
+                    c.new
                 );
             }
         }

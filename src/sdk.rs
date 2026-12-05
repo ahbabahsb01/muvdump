@@ -84,10 +84,10 @@ fn write_file(path: &Path, contents: &str) -> Result<u64, String> {
 }
 
 /// Namespace + declaring-type chain + short name, e.g. `A.B.Outer.Inner`.
-fn type_path(meta: &Metadata, ti: usize) -> String {
+fn type_path(meta: &Metadata, registry: &TypeRegistry, ti: usize) -> String {
     let td = &meta.type_defs[ti];
     let mut path = String::new();
-    let chain = meta.declaring_chain(ti);
+    let chain = registry.type_chain(ti);
     if !chain.is_empty() {
         path.push_str(&chain.join("."));
         path.push('.');
@@ -115,7 +115,7 @@ fn unique_type_ids(meta: &Metadata, registry: &TypeRegistry) -> Vec<Option<Strin
         if !(0..td.field_count as usize).any(|k| registry.field_offset(ti, k).is_some()) {
             continue;
         }
-        let base = sanitize_ident(&type_path(meta, ti));
+        let base = sanitize_ident(&type_path(meta, registry, ti));
         let mut id = base.clone();
         let mut n = 0u32;
         while used.contains(&id) {

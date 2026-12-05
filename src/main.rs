@@ -22,6 +22,11 @@ USAGE:
   muvdump dump    [options]            write only the dump.cs listing
   muvdump search  <query> [options]    find a type/field/method with offset or RVA
   muvdump info    [options]            metadata summary
+  muvdump strings [options]            write stringliterals.json
+  muvdump addresses [options]          write addresses.json + addresses.h (Type::Method -> RVA/VA)
+  muvdump cs      [options]            write C# stub SDK (out/cs/<Image>.cs)
+  muvdump re      [options]            write RE export (script.json, ida.py, ghidra.py, il2cpp.h)
+  muvdump find    <addr>               reverse-lookup a method by RVA/VA
   muvdump watch   [options]            watch the game files; auto-regenerate on change
   muvdump diff    --old <DIR> --new <DIR>   compare two game builds
   muvdump --version
@@ -31,6 +36,7 @@ OPTIONS:
   --meta <FILE>    explicit global-metadata.dat
   --asm  <FILE>    explicit GameAssembly.dll
   --out  <DIR>     output folder (default: out)
+  --full           sdk/auto: also write strings, addresses, C# stubs and RE export
   --old <DIR>      diff: old game folder
   --new <DIR>      diff: new game folder
   --interval <SEC> watch: poll interval in seconds (default 5)
@@ -52,6 +58,7 @@ struct Opts {
     new: Option<PathBuf>,
     interval: u64,
     once: bool,
+    full: bool,
     no_reg: bool,
     query: Vec<String>,
 }
@@ -107,6 +114,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     .map_err(|_| "--interval must be a number of seconds")?;
             }
             "--once" => o.once = true,
+            "--full" => o.full = true,
             "--no-reg" => o.no_reg = true,
             "--no-color" => {}
             "-V" | "--version" => {
@@ -202,7 +210,7 @@ fn run_once(opts: Opts) -> Result<(), String> {
             let registry = TypeRegistry::build(&meta, regs.as_ref());
             return search(&meta, &registry, &opts.query.join(" "));
         }
-        "dump" | "sdk" | "auto" => {}
+        "dump" | "sdk" | "auto" | "strings" | "addresses" | "cs" | "re" | "find" => {}
         other => return Err(format!("unknown command '{other}'")),
     }
 
@@ -248,15 +256,6 @@ fn run_once(opts: Opts) -> Result<(), String> {
     }
 
     let registry = TypeRegistry::build(&meta, regs_holder.as_ref());
-    let build = if regs_holder.is_some() {
-        Some(buildinfo::compute(&meta, &paths.meta, &paths.asm, regs_holder.as_ref())?)
-    } else {
-        None
-    };
-    if let Some(b) = &build {
-        ui::kv("build id", &b.build_id);
-        ui::kv("build time", buildinfo::timestamp_utc(b.pe_timestamp));
-    }
 
     match opts.cmd.as_str() {
         "dump" => {
@@ -268,16 +267,73 @@ fn run_once(opts: Opts) -> Result<(), String> {
         }
         "sdk" | "auto" => {
             let sdk_dir = opts.out.join("sdk");
+            let build = if regs_holder.is_some() {
+                Some(buildinfo::compute(&meta, &paths.meta, &paths.asm, regs_holder.as_ref())?)
+            } else {
+                None
+            };
+            if let Some(b) = &build {
+                ui::kv("build id", &b.build_id);
+                ui::kv("build time", buildinfo::timestamp_utc(b.pe_timestamp));
+            }
             ui::step("writing SDK");
             let stats = sdk::write_sdk(&meta, &registry, &sdk_dir, build.as_ref())?;
             ui::ok(format!(
                 "{} field offsets across {} types, {} methods",
                 stats.field_offsets, stats.con_types, stats.methods
             ));
+            if opts.full {
+                extra_exports(&meta, &registry, regs_holder.as_ref(), &sdk_dir)?;
+            }
             println!();
             println!("  {}", ui::bold(&format!("output: {}", sdk_dir.display())));
             for (name, bytes) in &stats.files {
                 ui::kv(name, &format!("{bytes} bytes"));
+            }
+        }
+        "strings" => {
+            std::fs::create_dir_all(&opts.out).map_err(|e| format!("create out dir: {e}"))?;
+            let path = opts.out.join("stringliterals.json");
+            let n = muvdump::export::write_string_literals(&meta, &path)?;
+            ui::ok(format!("{} ({n} literals)", path.display()));
+        }
+        "addresses" => {
+            let regs = regs_holder.as_ref().ok_or("addresses needs the binary (not --no-reg)")?;
+            std::fs::create_dir_all(&opts.out).map_err(|e| format!("create out dir: {e}"))?;
+            let entries = muvdump::export::collect_addresses(&meta, regs);
+            let json = opts.out.join("addresses.json");
+            let h = opts.out.join("addresses.h");
+            muvdump::export::write_addresses_json(&entries, &json)?;
+            muvdump::export::write_addresses_h(&entries, &h)?;
+            ui::ok(format!("{} entries -> {} , {}", entries.len(), json.display(), h.display()));
+        }
+        "cs" => {
+            let dir = opts.out.join("cs");
+            ui::step("writing C# stubs");
+            let (files, bytes) = muvdump::export::write_cs_stubs(&meta, &registry, &dir)?;
+            ui::ok(format!("{files} files, {bytes} bytes -> {}", dir.display()));
+        }
+        "re" => {
+            let regs = regs_holder.as_ref().ok_or("re needs the binary (not --no-reg)")?;
+            let dir = opts.out.join("re");
+            ui::step("writing RE export");
+            let (s, i, g, h) = re_export(&meta, &registry, regs, &dir)?;
+            ui::ok(format!("script.json {s} B, il2cpp.h {h} B -> {}", dir.display()));
+            ui::kv("ida.py", &format!("{} B", i));
+            ui::kv("ghidra.py", &format!("{} B", g));
+        }
+        "find" => {
+            let regs = regs_holder.as_ref().ok_or("find needs the binary (not --no-reg)")?;
+            let q = opts.query.join(" ").trim().to_string();
+            let addr = parse_addr(&q).ok_or_else(|| format!("'find' needs a hex/decimal address, got '{q}'"))?;
+            let hits = muvdump::export::find_by_address(&meta, regs, addr);
+            if hits.is_empty() {
+                ui::warn(format!("no method at {addr:#x}"));
+            } else {
+                println!("  {} hit(s) at {addr:#x}:", hits.len());
+                for h in hits.iter().take(50) {
+                    println!("    {h}");
+                }
             }
         }
         _ => unreachable!(),
@@ -290,6 +346,54 @@ fn run_once(opts: Opts) -> Result<(), String> {
 
 fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+fn parse_addr(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if let Ok(v) = u64::from_str_radix(t, 16) {
+        return Some(v);
+    }
+    t.parse::<u64>().ok()
+}
+
+fn re_export(
+    meta: &Metadata,
+    registry: &TypeRegistry,
+    regs: &Registrations,
+    dir: &Path,
+) -> Result<(u64, u64, u64, u64), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let script = dir.join("script.json");
+    let s = muvdump::export::write_script_json(meta, regs, &script)?;
+    let ida = dir.join("ida.py");
+    muvdump::export::write_ida_py(&ida)?;
+    let ghidra = dir.join("ghidra.py");
+    muvdump::export::write_ghidra_py(&ghidra)?;
+    let h = dir.join("il2cpp.h");
+    let hb = muvdump::export::write_il2cpp_h(meta, registry, &h)?;
+    Ok((s, file_len(&ida), file_len(&ghidra), hb))
+}
+
+fn extra_exports(
+    meta: &Metadata,
+    registry: &TypeRegistry,
+    regs: Option<&Registrations>,
+    dir: &Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    muvdump::export::write_string_literals(meta, &dir.join("stringliterals.json"))?;
+    let (files, bytes) = muvdump::export::write_cs_stubs(meta, registry, &dir.join("cs"))?;
+    if let Some(regs) = regs {
+        let entries = muvdump::export::collect_addresses(meta, regs);
+        muvdump::export::write_addresses_json(&entries, &dir.join("addresses.json"))?;
+        muvdump::export::write_addresses_h(&entries, &dir.join("addresses.h"))?;
+        re_export(meta, registry, regs, &dir.join("re"))?;
+    }
+    let _ = (files, bytes);
+    Ok(())
 }
 
 fn quick_fingerprint(paths: &locate::Paths) -> (u64, Option<SystemTime>, u64, Option<SystemTime>) {
