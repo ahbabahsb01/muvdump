@@ -55,7 +55,7 @@ folder is remembered in `%APPDATA%\muvdump\config.json`.
 
 Options: `--game`, `--meta`, `--asm`, `--out`, `--full`, `--only <A,B>`,
 `--json`, `--old`, `--new`, `--interval <sec>` (watch), `--once` (watch single
-pass), `--no-reg`, `--no-color`.
+pass), `--latest-only` (watch overwrite), `--no-reg`, `--no-color`.
 
 ## Auto-update / watch
 
@@ -69,6 +69,9 @@ Each detected build is dumped to `out\sdk\<buildId>\` (offsets.cs, offsets.hpp,
 schema.json, dump.cs, build.json) and `out\sdk\CURRENT.txt` names the latest one.
 A `buildId` is `<metadataSha8>-<peTimestamp>`, so you always know which SDK
 belongs to which game build.
+
+Add `--latest-only` to overwrite `out\sdk\` in place instead of one folder per
+build (keeps disk flat); every build id is still recorded in `out\sdk\history.tsv`.
 
 ## Diff between builds
 
@@ -104,9 +107,11 @@ method RVAs changed: 182221   methods +70 / -72
 ```
 
 `hooks` writes `hooks/hooks.cs`, `hooks/hooks.h` and `hooks/hooks.json` with
-`Type::Method -> RVA` for Harmony/Detours. `--only` matches a type's full name,
-short name or `.Suffix`, case-insensitively. `schema-diff <old> <new>` compares
-two saved `schema.json` files with no binaries present.
+`Type::Method -> RVA` for Harmony/Detours. Overloaded methods are named with
+their parameter count (`_ctor_0`, `_ctor_1`, ...). `--only` matches a type's full
+name, short name or `.Suffix`, case-insensitively. `schema-diff <old> <new>`
+compares two saved `schema.json` files with no binaries present; types are
+matched by `fullName` and repeated names are paired in file order.
 
 ## Extra exports
 

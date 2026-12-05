@@ -307,12 +307,46 @@ struct SchemaType {
     methods: HashMap<String, u32>,
 }
 
-fn schema_index(root: &Json) -> HashMap<String, SchemaType> {
-    let mut out = HashMap::new();
+fn read_type(c: &Json) -> Option<SchemaType> {
+    let mut fields = HashMap::new();
+    if let Some(fs) = c.get("fields").and_then(|f| f.as_arr()) {
+        for f in fs {
+            if let (Some(fname), Some(off)) = (
+                f.get("name").and_then(|n| n.as_str()),
+                f.get("offset").and_then(|o| o.as_i64()),
+            ) {
+                fields.insert(fname.to_string(), off as u32);
+            }
+        }
+    }
+    let mut methods = HashMap::new();
+    if let Some(ms) = c.get("methods").and_then(|m| m.as_arr()) {
+        for m in ms {
+            if let (Some(mname), Some(rva)) = (
+                m.get("name").and_then(|n| n.as_str()),
+                m.get("rva").and_then(|r| r.as_i64()),
+            ) {
+                let nparams = m
+                    .get("params")
+                    .and_then(|p| p.as_arr())
+                    .map(|p| p.len())
+                    .unwrap_or(0);
+                methods.insert(format!("{mname}/{nparams}"), rva as u32);
+            }
+        }
+    }
+    Some(SchemaType { fields, methods })
+}
+
+/// (total class count, groups keyed by fullName in file order).
+fn schema_index(root: &Json) -> (usize, HashMap<String, Vec<SchemaType>>) {
+    let mut total = 0usize;
+    let mut map: HashMap<String, Vec<SchemaType>> = HashMap::new();
     let Some(classes) = root.get("classes").and_then(|c| c.as_arr()) else {
-        return out;
+        return (0, map);
     };
     for c in classes {
+        total += 1;
         let name = c
             .get("fullName")
             .and_then(|n| n.as_str())
@@ -320,43 +354,21 @@ fn schema_index(root: &Json) -> HashMap<String, SchemaType> {
         let Some(name) = name else {
             continue;
         };
-        let mut fields = HashMap::new();
-        if let Some(fs) = c.get("fields").and_then(|f| f.as_arr()) {
-            for f in fs {
-                if let (Some(fname), Some(off)) = (
-                    f.get("name").and_then(|n| n.as_str()),
-                    f.get("offset").and_then(|o| o.as_i64()),
-                ) {
-                    fields.insert(fname.to_string(), off as u32);
-                }
-            }
+        if let Some(t) = read_type(c) {
+            map.entry(name.to_string()).or_default().push(t);
         }
-        let mut methods = HashMap::new();
-        if let Some(ms) = c.get("methods").and_then(|m| m.as_arr()) {
-            for m in ms {
-                if let (Some(mname), Some(rva)) = (
-                    m.get("name").and_then(|n| n.as_str()),
-                    m.get("rva").and_then(|r| r.as_i64()),
-                ) {
-                    let nparams = m
-                        .get("params")
-                        .and_then(|p| p.as_arr())
-                        .map(|p| p.len())
-                        .unwrap_or(0);
-                    methods.insert(format!("{mname}/{nparams}"), rva as u32);
-                }
-            }
-        }
-        out.insert(name.to_string(), SchemaType { fields, methods });
     }
-    out
+    (total, map)
 }
 
-/// Compare two `schema.json` files without the binaries.
+/// Compare two `schema.json` files without the binaries. Types are matched by
+/// `fullName`; when a name repeats (nested/compiler-generated), occurrences are
+/// paired in file order, so nothing is silently dropped.
 pub fn schema_diff(old: &Json, new: &Json, only: &[String]) -> String {
     use std::fmt::Write;
-    let a = schema_index(old);
-    let b = schema_index(new);
+    let (total_a, a) = schema_index(old);
+    let (total_b, b) = schema_index(new);
+
     let mut added: Vec<String> = b
         .keys()
         .filter(|k| !a.contains_key(*k) && matches_only(k, only))
@@ -375,26 +387,28 @@ pub fn schema_diff(old: &Json, new: &Json, only: &[String]) -> String {
     let mut field_changes: Vec<(String, String, u32, u32)> = Vec::new();
     let mut rva_changes = 0usize;
     let mut rva_samples: Vec<String> = Vec::new();
-    for (name, tb) in &b {
-        let Some(ta) = a.get(name) else {
+    for (name, gb) in &b {
+        let Some(ga) = a.get(name) else {
             continue;
         };
         if !matches_only(name, only) {
             continue;
         }
-        for (f, ob) in &tb.fields {
-            if let Some(oa) = ta.fields.get(f) {
-                if oa != ob {
-                    field_changes.push((name.clone(), f.clone(), *oa, *ob));
+        for (ta, tb) in ga.iter().zip(gb.iter()) {
+            for (f, ob) in &tb.fields {
+                if let Some(oa) = ta.fields.get(f) {
+                    if oa != ob {
+                        field_changes.push((name.clone(), f.clone(), *oa, *ob));
+                    }
                 }
             }
-        }
-        for (sig, rb) in &tb.methods {
-            if let Some(ra) = ta.methods.get(sig) {
-                if ra != rb {
-                    rva_changes += 1;
-                    if rva_samples.len() < 40 {
-                        rva_samples.push(format!("{name}.{sig}: 0x{ra:X} -> 0x{rb:X}"));
+            for (sig, rb) in &tb.methods {
+                if let Some(ra) = ta.methods.get(sig) {
+                    if ra != rb {
+                        rva_changes += 1;
+                        if rva_samples.len() < 40 {
+                            rva_samples.push(format!("{name}.{sig}: 0x{ra:X} -> 0x{rb:X}"));
+                        }
                     }
                 }
             }
@@ -406,9 +420,7 @@ pub fn schema_diff(old: &Json, new: &Json, only: &[String]) -> String {
     let _ = writeln!(s, "schema diff (offline, no binaries)");
     let _ = writeln!(
         s,
-        "types: {} -> {}   real +{} / -{}   (generated +{} / -{})",
-        a.len(),
-        b.len(),
+        "types: {total_a} -> {total_b}   real +{} / -{}   (generated +{} / -{})",
         real_added.len(),
         real_removed.len(),
         added.len() - real_added.len(),
@@ -435,7 +447,11 @@ pub fn schema_diff(old: &Json, new: &Json, only: &[String]) -> String {
         }
     }
     if !rva_samples.is_empty() {
-        let _ = writeln!(s, "\n[~] method RVA shifts (showing {} of {rva_changes}):", rva_samples.len());
+        let _ = writeln!(
+            s,
+            "\n[~] method RVA shifts (showing {} of {rva_changes}):",
+            rva_samples.len()
+        );
         for m in rva_samples.iter().take(40) {
             let _ = writeln!(s, "    {m}");
         }

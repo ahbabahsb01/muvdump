@@ -46,6 +46,7 @@ OPTIONS:
   --new <DIR>      diff: new game folder
   --interval <SEC> watch: poll interval in seconds (default 5)
   --once           watch: run one pass then exit
+  --latest-only    watch: overwrite out/sdk instead of one folder per build
   --no-reg         metadata only (skip binary, no offsets/RVAs)
   --no-color       disable colored output
 
@@ -72,6 +73,7 @@ struct Opts {
     new: Option<PathBuf>,
     interval: u64,
     once: bool,
+    latest_only: bool,
     full: bool,
     json: bool,
     only: Vec<String>,
@@ -130,6 +132,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     .map_err(|_| "--interval must be a number of seconds")?;
             }
             "--once" => o.once = true,
+            "--latest-only" => o.latest_only = true,
             "--full" => o.full = true,
             "--json" => o.json = true,
             "--only" => {
@@ -474,17 +477,21 @@ fn quick_fingerprint(paths: &locate::Paths) -> (u64, Option<SystemTime>, u64, Op
     )
 }
 
-fn watch_pass(paths: &locate::Paths, out: &Path) -> Result<BuildInfo, String> {
+fn watch_pass(paths: &locate::Paths, out: &Path, latest_only: bool) -> Result<BuildInfo, String> {
     let meta = Metadata::load(&paths.meta)?;
     let regs = load_registrations(&paths.asm, &meta)?;
     let registry = TypeRegistry::build(&meta, Some(&regs));
     let build = buildinfo::compute(&meta, &paths.meta, &paths.asm, Some(&regs))?;
-    let sdk_dir = out.join("sdk").join(&build.build_id);
-    let stats = sdk::write_sdk(&meta, &registry, &sdk_dir, Some(&build))?;
-    let current = out.join("sdk").join("CURRENT.txt");
-    let _ = std::fs::create_dir_all(out.join("sdk"));
+    let sdk_root = out.join("sdk");
+    let sdk_dir = if latest_only {
+        sdk_root.clone()
+    } else {
+        sdk_root.join(&build.build_id)
+    };
+    sdk::write_sdk(&meta, &registry, &sdk_dir, Some(&build))?;
+    let _ = std::fs::create_dir_all(&sdk_root);
     let _ = std::fs::write(
-        &current,
+        sdk_root.join("CURRENT.txt"),
         format!(
             "{}\n{}\n{}\n",
             build.build_id,
@@ -492,7 +499,23 @@ fn watch_pass(paths: &locate::Paths, out: &Path) -> Result<BuildInfo, String> {
             sdk_dir.display()
         ),
     );
-    let _ = stats;
+    // append history so every build id is recorded even with --latest-only
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(sdk_root.join("history.tsv"))
+    {
+        let _ = writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}",
+            build.build_id,
+            buildinfo::timestamp_utc(build.pe_timestamp),
+            build.type_definitions,
+            build.methods,
+            sdk_dir.display()
+        );
+    }
     Ok(build)
 }
 
@@ -504,6 +527,9 @@ fn run_watch(opts: Opts) -> Result<(), String> {
     ui::kv("interval", &format!("{}s", opts.interval));
     if opts.once {
         ui::kv("mode", "single pass (--once)");
+    }
+    if opts.latest_only {
+        ui::kv("mode", "latest-only (overwrite out/sdk)");
     }
 
     let mut last: Option<(u64, Option<SystemTime>, u64, Option<SystemTime>)> = None;
@@ -518,7 +544,7 @@ fn run_watch(opts: Opts) -> Result<(), String> {
                     .unwrap_or(0),
             );
             ui::step(format!("[{stamp}] change detected, regenerating"));
-            match watch_pass(&paths, &opts.out) {
+            match watch_pass(&paths, &opts.out, opts.latest_only) {
                 Ok(b) => ui::ok(buildinfo::summary_line(&b)),
                 Err(e) => ui::fail(format!("regenerate failed: {e}")),
             }
