@@ -165,6 +165,21 @@ impl PeImage {
                 .ok_or_else(|| format!("PE section '{}' RVA range overflows", section.name))?;
             sections.push(section);
         }
+        // A unique virtual owner keeps file mapping and section permissions consistent.
+        let mut virtual_sections: Vec<_> = sections
+            .iter()
+            .filter(|s| s.virtual_size.max(s.raw_size) != 0)
+            .collect();
+        virtual_sections.sort_unstable_by_key(|s| s.virtual_address);
+        for pair in virtual_sections.windows(2) {
+            let end = pair[0].virtual_address + pair[0].virtual_size.max(pair[0].raw_size);
+            if pair[1].virtual_address < end {
+                return Err(format!(
+                    "PE sections '{}' and '{}' have overlapping RVA ranges",
+                    pair[0].name, pair[1].name
+                ));
+            }
+        }
         self.image_base = image_base;
         self.sections = sections;
         Ok(self)
@@ -334,6 +349,49 @@ mod tests {
         assert_eq!(pe.va_to_rva(IMAGE_BASE + 0x1000), Some(0x1000));
         assert_eq!(pe.va_to_rva(IMAGE_BASE - 1), None);
         assert_eq!(pe.va_to_rva(IMAGE_BASE + u64::from(u32::MAX) + 1), None);
+    }
+
+    #[test]
+    fn rejects_overlapping_virtual_sections_including_zero_fill() {
+        // The first section's raw span ends at 0x1200, virtual padding at 0x1300.
+        for second_rva in [0x1000, 0x1100, 0x1200] {
+            let mut bytes = normal_pe();
+            put_u32(&mut bytes, SECTION_TABLE + 40 + 12, second_rva);
+            let err = PeImage::from_bytes(bytes).err().unwrap();
+            assert!(
+                err.contains(".rdata") && err.contains(".data") && err.contains("overlapping RVA"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_touching_or_unordered_disjoint_virtual_sections() {
+        let mut bytes = normal_pe();
+        put_u32(&mut bytes, SECTION_TABLE + 40 + 12, 0x1300);
+        let pe = PeImage::from_bytes(bytes.clone()).unwrap();
+        assert_eq!(pe.rva_to_offset(0x1300), Some(0x400));
+        assert_eq!(pe.bytes_at_rva(0x11FC, 8), None);
+
+        let first = bytes[SECTION_TABLE..SECTION_TABLE + 40].to_vec();
+        bytes.copy_within(SECTION_TABLE + 40..SECTION_TABLE + 80, SECTION_TABLE);
+        bytes[SECTION_TABLE + 40..SECTION_TABLE + 80].copy_from_slice(&first);
+        let pe = PeImage::from_bytes(bytes).unwrap();
+        assert_eq!(pe.rva_to_offset(0x1000), Some(0x200));
+        assert_eq!(pe.rva_to_offset(0x1300), Some(0x400));
+    }
+
+    #[test]
+    fn empty_virtual_sections_do_not_create_overlaps() {
+        let mut bytes = normal_pe();
+        let second = SECTION_TABLE + 40;
+        put_u32(&mut bytes, second + 8, 0);
+        put_u32(&mut bytes, second + 12, 0x1100);
+        put_u32(&mut bytes, second + 16, 0);
+        put_u32(&mut bytes, second + 20, 0);
+        bytes.truncate(0x400);
+        let pe = PeImage::from_bytes(bytes).unwrap();
+        assert_eq!(pe.rva_to_offset(0x1100), Some(0x300));
     }
 
     #[test]

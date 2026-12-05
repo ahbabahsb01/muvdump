@@ -286,6 +286,17 @@ fn read_u16_at(bytes: &[u8], at: usize) -> Result<u16, String> {
         .ok_or_else(|| format!("metadata truncated at {at:#x}"))
 }
 
+fn table_range(start: i32, count: i64, total: usize) -> Option<std::ops::Range<usize>> {
+    // Empty spans may use -1 or a one-past-end index; no entry is accessed.
+    if count == 0 {
+        return Some(0..0);
+    }
+    let start = usize::try_from(start).ok()?;
+    let end = start.checked_add(usize::try_from(count).ok()?)?;
+    // Consumers use signed metadata indices when walking these spans.
+    (end <= total && end <= i32::MAX as usize).then_some(start..end)
+}
+
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -439,7 +450,7 @@ impl Metadata {
         let parameter_default_values = Self::read_parameter_default_values(&bytes, &header)?;
         let attribute_data_ranges = Self::read_attribute_data_ranges(&bytes, &header)?;
 
-        Ok(Metadata {
+        let metadata = Metadata {
             bytes,
             version,
             header,
@@ -459,7 +470,122 @@ impl Metadata {
             field_default_values,
             parameter_default_values,
             attribute_data_ranges,
-        })
+        };
+        metadata.validate_table_ranges()?;
+        Ok(metadata)
+    }
+
+    fn validate_table_ranges(&self) -> Result<(), String> {
+        let range = |table: &str,
+                     index: usize,
+                     target: &str,
+                     start: i32,
+                     count: i64,
+                     total: usize| {
+            table_range(start, count, total).ok_or_else(|| {
+                format!(
+                    "metadata {table}[{index}] {target} range (start {start}, count {count}) exceeds {total} entries"
+                )
+            })
+        };
+        for (i, image) in self.image_defs.iter().enumerate() {
+            range(
+                "images",
+                i,
+                "typeDefinitions",
+                image.type_start,
+                i64::from(image.type_count),
+                self.type_defs.len(),
+            )?;
+        }
+        for (i, ty) in self.type_defs.iter().enumerate() {
+            for (target, start, count, total) in [
+                (
+                    "fields",
+                    ty.field_start,
+                    ty.field_count,
+                    self.field_defs.len(),
+                ),
+                (
+                    "methods",
+                    ty.method_start,
+                    ty.method_count,
+                    self.method_defs.len(),
+                ),
+                (
+                    "events",
+                    ty.event_start,
+                    ty.event_count,
+                    self.event_defs.len(),
+                ),
+                (
+                    "nestedTypes",
+                    ty.nested_types_start,
+                    ty.nested_type_count,
+                    self.nested_type_indices.len(),
+                ),
+                (
+                    "interfaces",
+                    ty.interfaces_start,
+                    ty.interfaces_count,
+                    self.interface_indices.len(),
+                ),
+                (
+                    "vtableMethods",
+                    ty.vtable_start,
+                    ty.vtable_count,
+                    self.header.vtable_methods.size as usize / 4,
+                ),
+                (
+                    "interfaceOffsets",
+                    ty.interface_offsets_start,
+                    ty.interface_offsets_count,
+                    self.header.interface_offsets.size as usize / 8,
+                ),
+            ] {
+                range("typeDefinitions", i, target, start, i64::from(count), total)?;
+            }
+            let properties = range(
+                "typeDefinitions",
+                i,
+                "properties",
+                ty.property_start,
+                i64::from(ty.property_count),
+                self.property_defs.len(),
+            )?;
+            for pi in properties {
+                let property = &self.property_defs[pi];
+                for (name, accessor) in [("get", property.get), ("set", property.set)] {
+                    if accessor >= 0 && accessor >= i32::from(ty.method_count) {
+                        return Err(format!(
+                            "metadata properties[{pi}] {name} accessor {accessor} is outside typeDefinitions[{i}] methods ({})",
+                            ty.method_count
+                        ));
+                    }
+                }
+            }
+        }
+        for (i, method) in self.method_defs.iter().enumerate() {
+            range(
+                "methods",
+                i,
+                "parameters",
+                method.parameter_start,
+                i64::from(method.parameter_count),
+                self.parameter_defs.len(),
+            )?;
+        }
+        for (i, container) in self.generic_containers.iter().enumerate() {
+            range(
+                "genericContainers",
+                i,
+                "genericParameters",
+                container.generic_parameter_start,
+                i64::from(container.type_argc),
+                self.generic_parameters.len(),
+            )?;
+        }
+        Ok(())
     }
 
     fn read_images(bytes: &[u8], header: &Header) -> Result<Vec<ImageDef>, String> {
@@ -888,12 +1014,15 @@ impl Metadata {
         let Some(container) = self.generic_containers.get(container_index as usize) else {
             return Vec::new();
         };
-        let start = container.generic_parameter_start.max(0) as usize;
-        let Some(end) = start.checked_add(container.type_argc.max(0) as usize) else {
+        let Some(range) = table_range(
+            container.generic_parameter_start,
+            i64::from(container.type_argc),
+            self.generic_parameters.len(),
+        ) else {
             return Vec::new();
         };
         self.generic_parameters
-            .get(start..end.min(self.generic_parameters.len()))
+            .get(range)
             .map(|s| s.to_vec())
             .unwrap_or_default()
     }
@@ -921,6 +1050,175 @@ mod tests {
         set_section(bytes, index, offset as u32, data.len() as u32);
         bytes.extend_from_slice(data);
         offset
+    }
+
+    fn record_offset(bytes: &[u8], section: usize) -> usize {
+        read_u32_at(bytes, 8 + section * 8).unwrap() as usize
+    }
+
+    fn member_ranges_v31() -> Vec<u8> {
+        let mut bytes = empty_v31();
+        add_section(&mut bytes, 2, b"\0");
+        add_section(&mut bytes, 3, &[0; 24]);
+        let mut property = [0; 20];
+        property[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        add_section(&mut bytes, 4, &property);
+        let mut methods = [0; 72];
+        methods[34..36].copy_from_slice(&1u16.to_le_bytes());
+        add_section(&mut bytes, 5, &methods);
+        add_section(&mut bytes, 10, &[0; 12]);
+        add_section(&mut bytes, 11, &[0; 12]);
+        add_section(&mut bytes, 12, &[0; 16]);
+        let mut container = [0; 16];
+        container[4..8].copy_from_slice(&1i32.to_le_bytes());
+        add_section(&mut bytes, 14, &container);
+        for section in [15, 16, 17] {
+            add_section(&mut bytes, section, &[0; 4]);
+        }
+        add_section(&mut bytes, 18, &[0; 8]);
+        let mut ty = [0; 88];
+        for at in (64..80).step_by(2) {
+            ty[at..at + 2].copy_from_slice(&1u16.to_le_bytes());
+        }
+        add_section(&mut bytes, 19, &ty);
+        let mut image = [0; 40];
+        image[12..16].copy_from_slice(&1u32.to_le_bytes());
+        add_section(&mut bytes, 20, &image);
+        bytes
+    }
+
+    #[test]
+    fn accepts_in_bounds_member_ranges() {
+        let metadata = Metadata::from_bytes(member_ranges_v31()).unwrap();
+        assert_eq!(metadata.image_of_type(0), Some(0));
+        assert_eq!(metadata.generic_parameters_of(0).len(), 1);
+        assert_eq!(metadata.method_defs[0].parameter_count, 1);
+    }
+
+    #[test]
+    fn rejects_image_ranges_outside_the_type_table() {
+        for (start, count) in [
+            (-1i32, 1u32),
+            (1, 1),
+            (i32::MAX, 1),
+            (0, i32::MAX as u32),
+            (1, u32::MAX),
+        ] {
+            let mut bytes = member_ranges_v31();
+            let at = record_offset(&bytes, 20);
+            bytes[at + 8..at + 12].copy_from_slice(&start.to_le_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&count.to_le_bytes());
+            let err = Metadata::from_bytes(bytes).err().unwrap();
+            assert!(err.contains("images[0]") && err.contains("type"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_nonempty_type_member_ranges_outside_their_tables() {
+        for (field, at, count_at, len) in [
+            ("fields", 32, 68, 1),
+            ("methods", 36, 64, 2),
+            ("events", 40, 70, 1),
+            ("properties", 44, 66, 1),
+            ("nestedTypes", 48, 72, 1),
+            ("interfaces", 52, 76, 1),
+            ("vtableMethods", 56, 74, 1),
+            ("interfaceOffsets", 60, 78, 1),
+        ] {
+            for (start, count) in [(-1i32, 2u16), (len, 1), (i32::MAX, 1), (0, u16::MAX)] {
+                let mut bytes = member_ranges_v31();
+                let record = record_offset(&bytes, 19);
+                bytes[record + at..record + at + 4].copy_from_slice(&start.to_le_bytes());
+                bytes[record + count_at..record + count_at + 2]
+                    .copy_from_slice(&count.to_le_bytes());
+                let err = Metadata::from_bytes(bytes).err().unwrap();
+                assert!(
+                    err.contains("typeDefinitions[0]") && err.contains(field),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_method_parameter_ranges_outside_the_parameter_table() {
+        for start in [-1i32, 1, i32::MAX] {
+            let mut bytes = member_ranges_v31();
+            let at = record_offset(&bytes, 5) + 16;
+            bytes[at..at + 4].copy_from_slice(&start.to_le_bytes());
+            bytes[at + 18..at + 20].copy_from_slice(&2u16.to_le_bytes());
+            let err = Metadata::from_bytes(bytes).err().unwrap();
+            assert!(
+                err.contains("methods[0]") && err.contains("parameters"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn property_accessors_must_be_local_to_the_owning_type() {
+        // A second method exists globally, but is outside this type's one-method range.
+        for accessor_at in [4, 8] {
+            for (method_start, accessor) in [(0i32, 1i32), (1, i32::MAX)] {
+                let mut bytes = member_ranges_v31();
+                let ty = record_offset(&bytes, 19);
+                bytes[ty + 36..ty + 40].copy_from_slice(&method_start.to_le_bytes());
+                let at = record_offset(&bytes, 4) + accessor_at;
+                bytes[at..at + 4].copy_from_slice(&accessor.to_le_bytes());
+                let err = Metadata::from_bytes(bytes).err().unwrap();
+                assert!(
+                    err.contains("properties[0]") && err.contains("accessor"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_generic_parameter_ranges_instead_of_truncating() {
+        for (start, count) in [(-1i32, 1i32), (1, 1), (0, 2), (0, -1), (0, i32::MAX)] {
+            let mut bytes = member_ranges_v31();
+            let at = record_offset(&bytes, 14);
+            bytes[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+            bytes[at + 12..at + 16].copy_from_slice(&start.to_le_bytes());
+            let err = Metadata::from_bytes(bytes).err().unwrap();
+            assert!(
+                err.contains("genericContainers[0]") && err.contains("genericParameters"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_ranges_do_not_require_a_dereferenceable_start() {
+        for start in [-1i32, 1, i32::MAX] {
+            let mut bytes = member_ranges_v31();
+            let ty = record_offset(&bytes, 19);
+            for at in (32..64).step_by(4) {
+                bytes[ty + at..ty + at + 4].copy_from_slice(&start.to_le_bytes());
+            }
+            bytes[ty + 64..ty + 80].fill(0);
+            let image = record_offset(&bytes, 20);
+            bytes[image + 8..image + 12].copy_from_slice(&start.to_le_bytes());
+            bytes[image + 12..image + 16].fill(0);
+            let method = record_offset(&bytes, 5);
+            bytes[method + 16..method + 20].copy_from_slice(&start.to_le_bytes());
+            bytes[method + 34..method + 36].fill(0);
+            let container = record_offset(&bytes, 14);
+            bytes[container + 4..container + 8].fill(0);
+            bytes[container + 12..container + 16].copy_from_slice(&start.to_le_bytes());
+            assert!(Metadata::from_bytes(bytes).is_ok(), "empty start {start}");
+        }
+    }
+
+    #[test]
+    fn generic_parameter_access_does_not_clamp_mutated_ranges() {
+        let mut metadata = Metadata::from_bytes(member_ranges_v31()).unwrap();
+        metadata.generic_containers[0].generic_parameter_start = -1;
+        assert!(metadata.generic_parameters_of(0).is_empty());
+        metadata.generic_containers[0].generic_parameter_start = 0;
+        metadata.generic_containers[0].type_argc = 2;
+        assert!(metadata.generic_parameters_of(0).is_empty());
     }
 
     #[test]
@@ -1084,12 +1382,9 @@ mod tests {
 
     #[test]
     fn image_lookup_handles_large_ranges_without_overflow() {
-        let mut bytes = empty_v31();
-        let mut image = vec![0; 40];
-        image[8..12].copy_from_slice(&i32::MAX.to_le_bytes());
-        image[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
-        add_section(&mut bytes, 20, &image);
-        let metadata = Metadata::from_bytes(bytes).unwrap();
+        let mut metadata = Metadata::from_bytes(member_ranges_v31()).unwrap();
+        metadata.image_defs[0].type_start = i32::MAX;
+        metadata.image_defs[0].type_count = u32::MAX;
         assert_eq!(metadata.image_of_type(i32::MAX as usize), Some(0));
         assert_eq!(metadata.image_of_type(usize::MAX), None);
     }
@@ -1101,5 +1396,7 @@ mod tests {
         assert!(Cursor::new(&[], usize::MAX).u32().is_err());
         assert!(Cursor::new(&[], usize::MAX).u16().is_err());
         assert!(Cursor::new(&[0; 3], 0).u32().is_err());
+        assert!(table_range(i32::MAX, 1, usize::MAX).is_none());
+        assert!(table_range(0, -1, usize::MAX).is_none());
     }
 }

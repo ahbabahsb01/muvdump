@@ -20,7 +20,7 @@ releases. The core executable is pure Rust with no external crates or .NET runti
 ## Download And Run
 
 1. Download **[muvdump.exe](https://github.com/ahbabahsb01/muvdump/releases/latest/download/muvdump.exe)** from the [latest release](https://github.com/ahbabahsb01/muvdump/releases/latest). Rust is not needed.
-2. Double-click it and choose **1: Dump + build SDK**. The window stays in the menu after success or failure.
+2. Double-click it and press **Enter** or choose **1: Build SDK**. The workspace shows your selected game and output location, and stays open after success or failure.
 3. If several file pairs are found, choose one. If nothing is found, paste the game folder, not the launcher folder.
 
 You can also **drag the game folder onto the exe**, or run:
@@ -34,8 +34,11 @@ A dragged-folder launch writes next to the executable and waits for Enter before
 closing when attached to a terminal, so its result stays readable.
 
 Menu output goes to `out\` next to the executable. CLI output goes to `out\`
-in the current working directory; change it with `--out`. Menu option **9** opens
-the output folder. Option **7** checks compatibility without writing an SDK.
+in the current working directory; change it with `--out`. Choose **4: Open results**
+to open the output folder. **3: Tools & full export** contains verification, full
+export, search, address lookup, game details, watch mode and an output-folder setting.
+Empty search/address prompts cancel, and invalid folder choices can be corrected
+without restarting. The selected file pair stays selected throughout the session.
 
 The release includes `SHA256SUMS.txt` for checking the download. No game binaries,
 assets or generated game SDKs are bundled with the executable.
@@ -44,7 +47,7 @@ assets or generated game SDKs are bundled with the executable.
 
 - Finds `GameAssembly.dll` and either a loose `global-metadata.dat` or the standard Unity `<client>_Data\il2cpp_data\Metadata\global-metadata.dat` layout.
 - Scans the current/executable directories and their parents, common drive locations, and Steam libraries. This is a bounded scan, not a recursive crawl of every disk.
-- Remembers a selected, structurally compatible installation in `%APPDATA%\muvdump\config.json`. A removed installation triggers a fresh scan.
+- Remembers a structurally compatible file pair in `%APPDATA%\muvdump\config.json`, including the selected metadata when a folder contains multiple candidates. Older folder-only settings still work. Missing files trigger a fresh scan.
 - Lists multiple candidates instead of silently dumping a different game. Noninteractive commands return an actionable error if the choice is ambiguous.
 - Reads the product/developer from Unity's `app.info` and the Unity version from `globalgamemanagers`, when those files are available. Missing identity is shown as unavailable, not guessed.
 - Reads the metadata format from its header and fingerprints the actual parsed bytes. No patch number or metadata version needs to be entered.
@@ -82,7 +85,7 @@ check as `structural` and includes `exactBuildProven: false`.
 
 | Command | Result |
 |---|---|
-| No arguments | Interactive menu, with visible errors and folder selection. |
+| No arguments | SDK workspace with game/output context, build progress, recovery hints and Tools. |
 | `auto` / `sdk` | Locate, check compatibility and write the core SDK. |
 | `sdk --full` | Also export strings, addresses, C# source stubs, hooks and RE helpers. |
 | `locate` | List/select an installation; `locate --game <folder>` validates and remembers it. |
@@ -91,7 +94,7 @@ check as `structural` and includes `exactBuildProven: false`.
 | `watch` | Regenerate when the selected game files change. |
 | `diff --old <folder> --new <folder>` | Compare two DLL/metadata pairs; supports `--json`. |
 | `schema-diff <old.json> <new.json>` | Compare saved schemas without game binaries. |
-| `search <query>` | Find types, fields and methods. |
+| `search <query>` | Find types, fields and method signatures; show RVA/VA when available. |
 | `find <address>` | Reverse-lookup a method address. Use `0x` for hex, digits alone for decimal. |
 | `dump` | Write the `dump.cs` listing only. |
 | `strings` | Write `stringliterals.json`. |
@@ -106,6 +109,9 @@ Common options: `--game`, `--meta`, `--asm`, `--out`, `--full`, `--only A,B`,
 `--no-reg`, `--no-color`, `--pause`. Use `--no-reg` for metadata-only output
 without field offsets or method RVAs. JSON is available for `verify`, `info`
 and `diff`; it never opens a selection prompt or pauses for Enter.
+For an extracted metadata file without `GameAssembly.dll`, use
+`info --no-reg --meta <file>` (add `--json` for automation), or `sdk --no-reg --meta <file>`.
+Missing option values, incompatible flags and missing command arguments fail before scanning.
 Hook exports use discovered types by default, without a game-specific watchlist.
 Use `--only A,B` to narrow `hooks` or the hooks included by `sdk --full`.
 
@@ -120,7 +126,8 @@ Use `--only A,B` to narrow `hooks` or the hooks included by `sdk --full`.
 ```
 
 `watch` follows the selected pair of files; it does not download game patches or
-update muvdump itself. Stop it with **Ctrl+C**. Failed passes are retried; with
+update muvdump itself. In the workspace, press **Enter** to return to Tools after
+the current export finishes. Stop a CLI watcher with **Ctrl+C**. Failed passes are retried; with
 `--once`, failure returns a nonzero exit code instead of reporting success.
 
 By default, builds are stored in `out\sdk\<buildId>\`; `CURRENT.txt` points to
@@ -150,6 +157,13 @@ Compiler-generated names may still churn between builds.
 Identifiers in the offsets files escape language keywords and resolve collisions.
 Offsets refer to stored fields, including compiler backing fields such as
 `<CurrentHp>k__BackingField`, not the property accessor itself.
+
+New exports track generated files with small ownership manifests. Rerunning a
+different export mode removes unchanged, tracked extras from the previous run;
+modified tracked files cause an error so you can preserve them or choose a fresh
+output folder. Untracked files are retained. Output generated by older versions
+without a manifest cannot be pruned safely; use a fresh `--out` folder when
+switching modes in an old output directory.
 
 **Extra outputs are not interchangeable with native layouts or interop assemblies:**
 
@@ -184,6 +198,10 @@ cargo test --locked --target-dir target
 cargo build --release --locked --target-dir target
 ```
 
+To also compile and run the generated DummyDll builder tests, set
+`MUVDUMP_TEST_DOTNET` to a .NET SDK host (for example, `dotnet` or its full path)
+before running `cargo test`. CI and release builds enable this check with .NET 8.
+
 Windows resources are embedded by `build.rs`; building the icon requires `windres`
 (MinGW). CI builds and tests main/PR changes. Release tags additionally run tests,
 check that the tag matches `--version`, and publish the exe plus its SHA-256 checksum.
@@ -192,7 +210,7 @@ check that the tag matches `--version`, and publish the exe plus its SHA-256 che
 
 - Offline Windows x64 IL2CPP files only, currently validated for metadata v31. Automatic detection does not bypass unsupported or protected formats.
 - Structural pair verification cannot establish exact same-build provenance without a trusted manifest.
-- SDK files are written individually, not as one atomic transaction. Keep a previous snapshot or use a fresh `--out` directory for important comparisons; rerun after an interrupted export.
+- SDK files are written individually, not as one atomic transaction. The completion marker `build.json` is published only after the requested SDK/full export finishes. Keep a previous snapshot or use a fresh `--out` directory for important comparisons; rerun after an interrupted export.
 - No live process dumping, game auto-patching or custom-attribute reconstruction. The tool reads game files and writes only its own output/configuration.
 - Automated fixtures cover detection, malformed inputs and output regressions. Real-game coverage remains narrower than all possible Unity/native layouts.
 

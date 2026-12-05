@@ -107,7 +107,13 @@ fn field_modifiers(attrs: u32) -> String {
 pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<(), String> {
     let mut out = String::with_capacity(64 << 20);
     for (i, image) in meta.image_defs.iter().enumerate() {
-        let _ = writeln!(out, "// Image {}: {} - {}", i, meta.string(image.name_index), image.type_start);
+        let _ = writeln!(
+            out,
+            "// Image {}: {} - {}",
+            i,
+            meta.string(image.name_index),
+            image.type_start
+        );
     }
     for image in &meta.image_defs {
         let type_end = image.type_start + image.type_count as i32;
@@ -125,16 +131,15 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                 }
             }
             for i in 0..td.interfaces_count as i32 {
-                if let Some(interface_type_index) = meta.interface_indices.get((td.interfaces_start + i) as usize) {
+                if let Some(interface_type_index) = meta
+                    .interface_indices
+                    .get((td.interfaces_start + i) as usize)
+                {
                     extends.push(registry.name_of_index(*interface_type_index));
                 }
             }
 
-            let _ = write!(
-                out,
-                "\n// Namespace: {}\n",
-                meta.string(td.namespace_index)
-            );
+            let _ = write!(out, "\n// Namespace: {}\n", meta.string(td.namespace_index));
             out.push_str(type_visibility(td.flags));
             if td.flags & 0x80 != 0 && td.flags & 0x100 != 0 {
                 out.push_str("static ");
@@ -164,7 +169,10 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                     let Some(fd) = meta.field_defs.get(i as usize) else {
                         continue;
                     };
-                    let attrs = registry.type_at(fd.type_index).map(|t| t.attrs).unwrap_or(0);
+                    let attrs = registry
+                        .type_at(fd.type_index)
+                        .map(|t| t.attrs)
+                        .unwrap_or(0);
                     out.push('\t');
                     out.push_str(&field_modifiers(attrs));
                     let _ = write!(
@@ -176,12 +184,15 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                     if attrs & FIELD_ATTRIBUTE_LITERAL != 0 {
                         if let Some(dv) = meta.field_default_value(i as usize) {
                             if dv.data_index != -1 {
-                                if let Some(v) = registry.const_value(dv.type_index, dv.data_index) {
+                                if let Some(v) = registry.const_value(dv.type_index, dv.data_index)
+                                {
                                     let _ = write!(out, " = {v}");
                                 }
                             }
                         }
-                    } else if let Some(offset) = registry.field_offset(type_index as usize, (i - td.field_start) as usize) {
+                    } else if let Some(offset) =
+                        registry.field_offset(type_index as usize, (i - td.field_start) as usize)
+                    {
                         let _ = write!(out, "; // 0x{offset:X}");
                     }
                     out.push('\n');
@@ -196,7 +207,8 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                     };
                     out.push('\t');
                     if pd.get >= 0 {
-                        if let Some(md) = meta.method_defs.get((td.method_start + pd.get) as usize) {
+                        if let Some(md) = meta.method_defs.get((td.method_start + pd.get) as usize)
+                        {
                             out.push_str(&method_modifiers(md.flags));
                             let _ = write!(
                                 out,
@@ -206,7 +218,8 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                             );
                         }
                     } else if pd.set >= 0 {
-                        if let Some(md) = meta.method_defs.get((td.method_start + pd.set) as usize) {
+                        if let Some(md) = meta.method_defs.get((td.method_start + pd.set) as usize)
+                        {
                             out.push_str(&method_modifiers(md.flags));
                             let ptype = meta
                                 .parameter_defs
@@ -240,7 +253,8 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                     out.push('\n');
                     if let Some(image_index) = meta.image_of_type(type_index as usize) {
                         if let Some(regs) = registry.regs {
-                            if let Some(ptr) = regs.method_pointer_for_token(image_index, md.token) {
+                            if let Some(ptr) = regs.method_pointer_for_token(image_index, md.token)
+                            {
                                 if ptr != 0 {
                                     if let Some(rva) = regs.pe.va_to_rva(ptr) {
                                         let _ = writeln!(
@@ -264,19 +278,28 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                     for gp in meta.generic_parameters_of(md.generic_container_index) {
                         let _ = write!(method_name, "<{}>", meta.string(gp.name_index));
                     }
-                    let _ = write!(out, "{} {method_name}(", registry.name_of_index(md.return_type));
+                    let _ = write!(
+                        out,
+                        "{} {method_name}(",
+                        registry.name_of_index(md.return_type)
+                    );
                     let mut params = Vec::new();
                     for j in 0..md.parameter_count as i32 {
-                        let Some(pd) = meta.parameter_defs.get((md.parameter_start + j) as usize) else {
+                        let Some(pd) = meta.parameter_defs.get((md.parameter_start + j) as usize)
+                        else {
                             continue;
                         };
                         let ptype = registry.type_at(pd.type_index);
                         let mut s = String::new();
                         if let Some(pt) = ptype {
                             if pt.byref {
-                                if pt.attrs & PARAM_ATTRIBUTE_OUT != 0 && pt.attrs & PARAM_ATTRIBUTE_IN == 0 {
+                                if pt.attrs & PARAM_ATTRIBUTE_OUT != 0
+                                    && pt.attrs & PARAM_ATTRIBUTE_IN == 0
+                                {
                                     s.push_str("out ");
-                                } else if pt.attrs & PARAM_ATTRIBUTE_OUT == 0 && pt.attrs & PARAM_ATTRIBUTE_IN != 0 {
+                                } else if pt.attrs & PARAM_ATTRIBUTE_OUT == 0
+                                    && pt.attrs & PARAM_ATTRIBUTE_IN != 0
+                                {
                                     s.push_str("in ");
                                 } else {
                                     s.push_str("ref ");
@@ -290,7 +313,12 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
                                 }
                             }
                         }
-                        let _ = write!(s, "{} {}", registry.name_of_index(pd.type_index), meta.string(pd.name_index));
+                        let _ = write!(
+                            s,
+                            "{} {}",
+                            registry.name_of_index(pd.type_index),
+                            meta.string(pd.name_index)
+                        );
                         params.push(s);
                     }
                     out.push_str(&params.join(", "));
@@ -309,33 +337,42 @@ pub fn dump_cs(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> Result<
 }
 
 pub fn summary(meta: &Metadata) -> Result<(), String> {
-    println!("metadata version : {}", meta.version);
-    println!("images           : {}", meta.image_defs.len());
-    println!("assemblies       : {}", meta.assembly_defs.len());
-    println!("type definitions : {}", meta.type_defs.len());
-    println!("method definitions: {}", meta.method_defs.len());
-    println!("field definitions : {}", meta.field_defs.len());
-    println!("parameters        : {}", meta.parameter_defs.len());
-    println!("properties        : {}", meta.property_defs.len());
-    println!("events            : {}", meta.event_defs.len());
-    println!("string literals   : {}", meta.string_literals.len());
+    crate::ui::kv("Metadata format", format!("v{}", meta.version));
+    crate::ui::kv("Images", meta.image_defs.len().to_string());
+    crate::ui::kv("Assemblies", meta.assembly_defs.len().to_string());
+    crate::ui::kv("Types", meta.type_defs.len().to_string());
+    crate::ui::kv("Methods", meta.method_defs.len().to_string());
+    crate::ui::kv("Fields", meta.field_defs.len().to_string());
+    crate::ui::kv("Parameters", meta.parameter_defs.len().to_string());
+    crate::ui::kv("Properties", meta.property_defs.len().to_string());
+    crate::ui::kv("Events", meta.event_defs.len().to_string());
+    crate::ui::kv("String literals", meta.string_literals.len().to_string());
     Ok(())
 }
 
 pub fn search(meta: &Metadata, registry: &TypeRegistry, query: &str) -> Result<(), String> {
-    if query.is_empty() {
+    if query.trim().is_empty() {
         return Err("search needs a query".into());
     }
     let q = query.to_lowercase();
     let mut hits = 0usize;
-    for (i, td) in meta.type_defs.iter().enumerate() {
-        let full = meta.type_name(i);
+    'types: for (i, td) in meta.type_defs.iter().enumerate() {
+        let full = registry.qualified_name(i);
         if full.to_lowercase().contains(&q) {
-            println!("type   {full}  (TypeDefIndex {i}, image {})", meta.image_name(meta.image_of_type(i).unwrap_or(0)));
+            println!(
+                "  type   {}  (index {i}, image {})",
+                crate::ui::text(&full),
+                crate::ui::text(&meta.image_name(meta.image_of_type(i).unwrap_or(0)))
+            );
             hits += 1;
+            if hits == 500 {
+                break;
+            }
         }
         for f in td.field_start..td.field_start + td.field_count as i32 {
-            let Some(fd) = meta.field_defs.get(f as usize) else { continue };
+            let Some(fd) = meta.field_defs.get(f as usize) else {
+                continue;
+            };
             let name = meta.string(fd.name_index);
             if name.to_lowercase().contains(&q) {
                 let ty = registry.name_of_index(fd.type_index);
@@ -343,23 +380,101 @@ pub fn search(meta: &Metadata, registry: &TypeRegistry, query: &str) -> Result<(
                     .field_offset(i, (f - td.field_start) as usize)
                     .map(|o| format!(" // 0x{o:X}"))
                     .unwrap_or_default();
-                println!("field  {full}.{name} : {ty}{off}");
+                println!(
+                    "  field  {}",
+                    crate::ui::text(&format!("{full}.{name} : {ty}{off}"))
+                );
                 hits += 1;
+                if hits == 500 {
+                    break 'types;
+                }
             }
         }
         for m in td.method_start..td.method_start + td.method_count as i32 {
-            let Some(md) = meta.method_defs.get(m as usize) else { continue };
+            let Some(md) = meta.method_defs.get(m as usize) else {
+                continue;
+            };
             let name = meta.string(md.name_index);
             if name.to_lowercase().contains(&q) {
-                println!("method {full}.{name} -> {}  (method index {m})", registry.name_of_index(md.return_type));
+                let parameters = (0..md.parameter_count as i32)
+                    .filter_map(|offset| {
+                        let parameter = meta
+                            .parameter_defs
+                            .get((md.parameter_start + offset) as usize)?;
+                        let reference = if registry
+                            .type_at(parameter.type_index)
+                            .map(|t| t.byref)
+                            .unwrap_or(false)
+                        {
+                            "ref "
+                        } else {
+                            ""
+                        };
+                        Some(format!(
+                            "{reference}{} {}",
+                            registry.name_of_index(parameter.type_index),
+                            meta.string(parameter.name_index)
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let generic_names = meta
+                    .generic_parameters_of(md.generic_container_index)
+                    .iter()
+                    .map(|p| meta.string(p.name_index))
+                    .collect::<Vec<_>>();
+                let generic = if generic_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", generic_names.join(", "))
+                };
+                let address = registry
+                    .regs
+                    .and_then(|regs| {
+                        let image = meta.image_of_type(i)?;
+                        let pointer = regs
+                            .method_pointer_for_token(image, md.token)
+                            .filter(|p| *p != 0)?;
+                        let rva = regs.pe.va_to_rva(pointer)?;
+                        Some(format!("RVA 0x{rva:X} / VA 0x{pointer:X}"))
+                    })
+                    .unwrap_or_else(|| {
+                        if registry.regs.is_some() {
+                            "native address unavailable".into()
+                        } else {
+                            "native address unavailable (metadata only)".into()
+                        }
+                    });
+                let return_reference = if registry
+                    .type_at(md.return_type)
+                    .map(|t| t.byref)
+                    .unwrap_or(false)
+                {
+                    "ref "
+                } else {
+                    ""
+                };
+                println!(
+                    "  method {}",
+                    crate::ui::text(&format!(
+                        "{full}.{name}{generic}({parameters}) -> {return_reference}{}  [{address}]",
+                        registry.name_of_index(md.return_type)
+                    ))
+                );
                 hits += 1;
+                if hits == 500 {
+                    break 'types;
+                }
             }
         }
-        if hits > 500 {
-            println!("... truncated after 500 hits");
-            break;
-        }
     }
-    println!("{hits} hit(s) for '{query}'");
+    println!("\n  {hits} result(s) for '{}'", crate::ui::text(query));
+    if hits == 500 {
+        crate::ui::info(
+            "Showing the first 500 results. Use a more specific name to narrow the search.",
+        );
+    } else if hits == 0 {
+        crate::ui::info("Try a shorter type, field or method name. Matching ignores letter case.");
+    }
     Ok(())
 }

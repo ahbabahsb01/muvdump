@@ -11,9 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
       - name: Install MinGW (windres for the exe icon)
         run: choco install mingw -y --no-progress
       - name: Build
         run: cargo build --release --locked
       - name: Test
+        env:
+          MUVDUMP_TEST_DOTNET: dotnet
         run: cargo test --release --locked

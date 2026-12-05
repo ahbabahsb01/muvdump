@@ -175,7 +175,7 @@ pub fn sanitize_ident(name: &str) -> String {
     out
 }
 
-fn unique_member_ids(names: &[&str], enclosing: &str) -> Vec<String> {
+pub(crate) fn unique_member_ids(names: &[&str], enclosing: &str) -> Vec<String> {
     let bases: Vec<String> = names.iter().map(|name| sanitize_ident(name)).collect();
     let mut used = std::collections::HashSet::from([enclosing.to_string()]);
     let mut ids = vec![String::new(); names.len()];
@@ -244,8 +244,292 @@ fn collect(meta: &Metadata, registry: &TypeRegistry) -> Vec<TypeRow> {
 }
 
 fn write_file(path: &Path, contents: &str) -> Result<u64, String> {
-    std::fs::write(path, contents).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(contents.len() as u64)
+    write_atomic(path, contents.as_bytes())
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return meta.file_attributes() & 0x400 != 0;
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<u64, String> {
+    write_atomic_with(path, |w| {
+        w.write_all(contents)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(contents.len() as u64)
+    })
+}
+
+pub(crate) fn write_atomic_with<T>(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.is_file() || is_link(&meta) {
+            return Err(format!("not a regular output file: {}", path.display()));
+        }
+    }
+    let (temp, file) = loop {
+        let temp = parent.join(format!(
+            ".muvdump-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {}: {e}", temp.display())),
+        }
+    };
+    let result = (|| {
+        let mut writer = BufWriter::new(file);
+        let value = write(&mut writer)?;
+        writer
+            .flush()
+            .map_err(|e| format!("flush {}: {e}", temp.display()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| format!("flush {}: {e}", temp.display()))?;
+        drop(writer);
+        std::fs::rename(&temp, path).map_err(|e| format!("publish {}: {e}", path.display()))?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OutputKind {
+    Extras,
+    Cs,
+    DummyDll,
+}
+
+impl OutputKind {
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Extras => "exports",
+            Self::Cs => "cs",
+            Self::DummyDll => "dummydll",
+        }
+    }
+
+    fn accepts(self, name: &str) -> bool {
+        match self {
+            Self::Extras => matches!(
+                name,
+                "stringliterals.json"
+                    | "addresses.json"
+                    | "addresses.h"
+                    | "script.json"
+                    | "ida.py"
+                    | "ghidra.py"
+                    | "ghidra_struct.py"
+                    | "il2cpp.h"
+                    | "hooks.cs"
+                    | "hooks.h"
+                    | "hooks.json"
+            ),
+            Self::Cs | Self::DummyDll => {
+                let extension = if matches!(self, Self::Cs) {
+                    ".cs"
+                } else {
+                    ".dll"
+                };
+                name.strip_suffix(extension).is_some_and(|stem| {
+                    !stem.is_empty() && stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                })
+            }
+        }
+    }
+}
+
+/// A bounded ownership ledger, not a transaction or permission to delete a directory.
+/// Only unchanged generated leaves listed here may be removed on a later run.
+pub(crate) struct GeneratedFiles {
+    kind: OutputKind,
+    files: std::collections::BTreeMap<String, String>,
+}
+
+impl GeneratedFiles {
+    fn path(dir: &Path, kind: OutputKind) -> std::path::PathBuf {
+        dir.join(format!(".muvdump-{}.json", kind.scope()))
+    }
+
+    pub(crate) fn load(dir: &Path, kind: OutputKind) -> Result<Self, String> {
+        let mut result = Self {
+            kind,
+            files: Default::default(),
+        };
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if !meta.is_dir() || is_link(&meta) => {
+                return Err(format!("not a regular output directory: {}", dir.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+            Err(e) => return Err(format!("inspect {}: {e}", dir.display())),
+        }
+        let path = Self::path(dir, kind);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || is_link(&meta) => {
+                return Err(format!("not a regular output manifest: {}", path.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+            Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+        }
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let invalid = || format!("invalid generated-file manifest: {}", path.display());
+        let json = crate::json::parse(&text).map_err(|e| format!("{}: {e}", invalid()))?;
+        if json.get("format").and_then(crate::json::Json::as_str) != Some("muvdump-generated-v1")
+            || json.get("scope").and_then(crate::json::Json::as_str) != Some(kind.scope())
+        {
+            return Err(invalid());
+        }
+        let files = json
+            .get("files")
+            .and_then(crate::json::Json::as_arr)
+            .ok_or_else(invalid)?;
+        let mut used = std::collections::HashSet::new();
+        for file in files {
+            let name = file
+                .get("name")
+                .and_then(crate::json::Json::as_str)
+                .ok_or_else(invalid)?;
+            let hash = file
+                .get("sha256")
+                .and_then(crate::json::Json::as_str)
+                .ok_or_else(invalid)?;
+            if !kind.accepts(name)
+                || !used.insert(name.to_ascii_lowercase())
+                || hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            {
+                return Err(invalid());
+            }
+            result.files.insert(name.to_string(), hash.to_string());
+        }
+        Ok(result)
+    }
+
+    fn save(&self, dir: &Path) -> Result<(), String> {
+        let mut text = format!(
+            "{{\"format\":\"muvdump-generated-v1\",\"scope\":\"{}\",\"files\":[",
+            self.kind.scope()
+        );
+        for (i, (name, hash)) in self.files.iter().enumerate() {
+            if i != 0 {
+                text.push(',');
+            }
+            let _ = write!(
+                text,
+                "{{\"name\":{},\"sha256\":\"{hash}\"}}",
+                crate::json::quote(name)
+            );
+        }
+        text.push_str("]}\n");
+        write_atomic(&Self::path(dir, self.kind), text.as_bytes())?;
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self, dir: &Path) -> Result<(), String> {
+        // Check the whole set before deleting anything. Edited files and links are never removed.
+        let mut remove = Vec::new();
+        for (name, hash) in &self.files {
+            let path = dir.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+                Ok(meta) => {
+                    if !meta.is_file()
+                        || is_link(&meta)
+                        || crate::hash::sha256_file(&path)? != *hash
+                    {
+                        return Err(format!("generated output was modified or replaced; preserving {} (use a different output directory)", path.display()));
+                    }
+                }
+            }
+            remove.push(path);
+        }
+        for path in remove {
+            std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+        if !self.files.is_empty() {
+            self.files.clear();
+            self.save(dir)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record(&mut self, dir: &Path, name: &str) -> Result<(), String> {
+        if !self.kind.accepts(name) {
+            return Err(format!("invalid generated output name: {name}"));
+        }
+        let path = dir.join(name);
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("inspect {}: {e}", path.display()))?;
+        if !meta.is_file() || is_link(&meta) {
+            return Err(format!("not a regular generated file: {}", path.display()));
+        }
+        self.files
+            .insert(name.to_string(), crate::hash::sha256_file(&path)?);
+        self.save(dir)
+    }
+}
+
+pub(crate) fn record_extra(path: &Path) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid export path")?;
+    // Public single-file exporters also accept arbitrary caller-chosen filenames.
+    if OutputKind::Extras.accepts(name) {
+        GeneratedFiles::load(dir, OutputKind::Extras)?.record(dir, name)?;
+    }
+    Ok(())
+}
+
+pub fn invalidate_build_info(out_dir: &Path) -> Result<(), String> {
+    let path = out_dir.join("build.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
+}
+
+/// Publish only after all requested outputs, including optional extras, succeeded.
+pub fn write_build_info(
+    out_dir: &Path,
+    build: &crate::buildinfo::BuildInfo,
+) -> Result<u64, String> {
+    invalidate_build_info(out_dir)?;
+    write_atomic(&out_dir.join("build.json"), build.to_json().as_bytes())
 }
 
 /// Stable, collision-free identifiers for every type that has at least one
@@ -397,167 +681,167 @@ fn write_schema_json(
     rows: &[TypeRow],
     path: &Path,
 ) -> Result<(usize, usize), String> {
-    let file =
-        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(file);
-    let g = |w: &mut BufWriter<std::fs::File>, s: &str| -> Result<(), String> {
-        w.write_all(s.as_bytes()).map_err(|e| e.to_string())
-    };
+    let method_total = write_atomic_with(path, |mut w| {
+        let g = |w: &mut BufWriter<std::fs::File>, s: &str| -> Result<(), String> {
+            w.write_all(s.as_bytes()).map_err(|e| e.to_string())
+        };
 
-    let mut buf = String::new();
-    buf.push_str("{\n");
-    let _ = writeln!(buf, "  \"generator\": \"muvdump\",");
-    let _ = writeln!(buf, "  \"metadataVersion\": {},", meta.version);
-    let _ = writeln!(buf, "  \"images\": {},", meta.image_defs.len());
-    let _ = writeln!(buf, "  \"typeDefinitions\": {},", meta.type_defs.len());
-    let _ = writeln!(buf, "  \"methods\": {},", meta.method_defs.len());
-    if let Some(regs) = registry.regs {
-        let _ = writeln!(
-            buf,
-            "  \"codeRegistration\": {}, \"metadataRegistration\": {},",
-            regs.code_registration_va, regs.metadata_registration_va
-        );
-    }
-    buf.push_str("  \"classes\": [\n");
-
-    let mut method_total = 0usize;
-    let mut first_class = true;
-    for (ti, td) in meta.type_defs.iter().enumerate() {
-        if !first_class {
-            buf.push_str(",\n");
+        let mut buf = String::new();
+        buf.push_str("{\n");
+        let _ = writeln!(buf, "  \"generator\": \"muvdump\",");
+        let _ = writeln!(buf, "  \"metadataVersion\": {},", meta.version);
+        let _ = writeln!(buf, "  \"images\": {},", meta.image_defs.len());
+        let _ = writeln!(buf, "  \"typeDefinitions\": {},", meta.type_defs.len());
+        let _ = writeln!(buf, "  \"methods\": {},", meta.method_defs.len());
+        if let Some(regs) = registry.regs {
+            let _ = writeln!(
+                buf,
+                "  \"codeRegistration\": {}, \"metadataRegistration\": {},",
+                regs.code_registration_va, regs.metadata_registration_va
+            );
         }
-        first_class = false;
-        let image = meta
-            .image_of_type(ti)
-            .map(|i| meta.image_name(i).to_string())
-            .unwrap_or_default();
+        buf.push_str("  \"classes\": [\n");
 
-        buf.push_str("    {");
-        let _ = write!(
-            buf,
-            "\"name\":\"{}\",\"fullName\":\"{}\",\"image\":\"{}\",\"kind\":\"{}\"",
-            json_escape(&rows[ti].name),
-            json_escape(&registry.qualified_name(ti)),
-            json_escape(&image),
-            if rows[ti].is_enum {
-                "enum"
-            } else if rows[ti].is_value {
-                "struct"
-            } else {
-                "class"
+        let mut method_total = 0usize;
+        let mut first_class = true;
+        for (ti, td) in meta.type_defs.iter().enumerate() {
+            if !first_class {
+                buf.push_str(",\n");
             }
-        );
-        if !rows[ti].parent.is_empty() {
-            let _ = write!(buf, ",\"parent\":\"{}\"", json_escape(&rows[ti].parent));
-        }
+            first_class = false;
+            let image = meta
+                .image_of_type(ti)
+                .map(|i| meta.image_name(i).to_string())
+                .unwrap_or_default();
 
-        // fields
-        buf.push_str(",\"fields\":[");
-        let mut first = true;
-        for k in 0..td.field_count as usize {
-            let field_index = (td.field_start as usize) + k;
-            let fname = meta.field_name(field_index).to_string();
-            let ftype = registry.name_of_index(meta.field_defs[field_index].type_index);
-            let off = registry.field_offset(ti, k);
-            let attrs = registry
-                .type_at(meta.field_defs[field_index].type_index)
-                .map(|t| t.attrs)
-                .unwrap_or(0);
-            let is_static = attrs & 0x10 != 0;
-            if !first {
-                buf.push(',');
-            }
-            first = false;
+            buf.push_str("    {");
             let _ = write!(
                 buf,
-                "{{\"name\":\"{}\",\"type\":\"{}\"",
-                json_escape(&fname),
-                json_escape(&ftype)
+                "\"name\":\"{}\",\"fullName\":\"{}\",\"image\":\"{}\",\"kind\":\"{}\"",
+                json_escape(&rows[ti].name),
+                json_escape(&registry.qualified_name(ti)),
+                json_escape(&image),
+                if rows[ti].is_enum {
+                    "enum"
+                } else if rows[ti].is_value {
+                    "struct"
+                } else {
+                    "class"
+                }
             );
-            if is_static {
-                buf.push_str(",\"static\":true");
-            } else if let Some(o) = off {
-                let _ = write!(buf, ",\"offset\":{o}");
+            if !rows[ti].parent.is_empty() {
+                let _ = write!(buf, ",\"parent\":\"{}\"", json_escape(&rows[ti].parent));
             }
-            if attrs & 0x40 != 0 {
-                buf.push_str(",\"const\":true");
-            }
-            buf.push('}');
-        }
-        buf.push(']');
 
-        // methods
-        buf.push_str(",\"methods\":[");
-        let mut first = true;
-        for m in td.method_start..td.method_start + td.method_count as i32 {
-            let Some(md) = meta.method_defs.get(m as usize) else {
-                continue;
-            };
-            let mname = meta.string(md.name_index).to_string();
-            let ret = registry.name_of_index(md.return_type);
-            let generic_arity = meta
-                .generic_containers
-                .get(md.generic_container_index as usize)
-                .map(|gc| gc.type_argc.max(0))
-                .unwrap_or(0);
-            let rva = meta
-                .image_of_type(ti)
-                .and_then(|img| {
-                    registry
-                        .regs
-                        .and_then(|r| r.method_pointer_for_token(img, md.token))
-                })
-                .and_then(|p| registry.regs.and_then(|r| r.pe.va_to_rva(p)));
-            if !first {
-                buf.push(',');
+            // fields
+            buf.push_str(",\"fields\":[");
+            let mut first = true;
+            for k in 0..td.field_count as usize {
+                let field_index = (td.field_start as usize) + k;
+                let fname = meta.field_name(field_index).to_string();
+                let ftype = registry.name_of_index(meta.field_defs[field_index].type_index);
+                let off = registry.field_offset(ti, k);
+                let attrs = registry
+                    .type_at(meta.field_defs[field_index].type_index)
+                    .map(|t| t.attrs)
+                    .unwrap_or(0);
+                let is_static = attrs & 0x10 != 0;
+                if !first {
+                    buf.push(',');
+                }
+                first = false;
+                let _ = write!(
+                    buf,
+                    "{{\"name\":\"{}\",\"type\":\"{}\"",
+                    json_escape(&fname),
+                    json_escape(&ftype)
+                );
+                if is_static {
+                    buf.push_str(",\"static\":true");
+                } else if let Some(o) = off {
+                    let _ = write!(buf, ",\"offset\":{o}");
+                }
+                if attrs & 0x40 != 0 {
+                    buf.push_str(",\"const\":true");
+                }
+                buf.push('}');
             }
-            first = false;
-            let _ = write!(
+            buf.push(']');
+
+            // methods
+            buf.push_str(",\"methods\":[");
+            let mut first = true;
+            for m in td.method_start..td.method_start + td.method_count as i32 {
+                let Some(md) = meta.method_defs.get(m as usize) else {
+                    continue;
+                };
+                let mname = meta.string(md.name_index).to_string();
+                let ret = registry.name_of_index(md.return_type);
+                let generic_arity = meta
+                    .generic_containers
+                    .get(md.generic_container_index as usize)
+                    .map(|gc| gc.type_argc.max(0))
+                    .unwrap_or(0);
+                let rva = meta
+                    .image_of_type(ti)
+                    .and_then(|img| {
+                        registry
+                            .regs
+                            .and_then(|r| r.method_pointer_for_token(img, md.token))
+                    })
+                    .and_then(|p| registry.regs.and_then(|r| r.pe.va_to_rva(p)));
+                if !first {
+                    buf.push(',');
+                }
+                first = false;
+                let _ = write!(
                 buf,
                 "{{\"name\":\"{}\",\"return\":\"{}\",\"returnByRef\":{},\"genericArity\":{generic_arity}",
                 json_escape(&mname),
                 json_escape(&ret),
                 registry.type_at(md.return_type).map(|t| t.byref).unwrap_or(false)
             );
-            if let Some(rva) = rva {
-                let _ = write!(buf, ",\"rva\":{rva}");
-            }
-            if md.slot != u16::MAX {
-                let _ = write!(buf, ",\"slot\":{}", md.slot);
-            }
-            buf.push_str(",\"params\":[");
-            for j in 0..md.parameter_count as i32 {
-                let Some(pd) = meta.parameter_defs.get((md.parameter_start + j) as usize) else {
-                    continue;
-                };
-                if j > 0 {
-                    buf.push(',');
+                if let Some(rva) = rva {
+                    let _ = write!(buf, ",\"rva\":{rva}");
                 }
-                let _ = write!(
-                    buf,
-                    "{{\"name\":\"{}\",\"type\":\"{}\",\"byRef\":{}}}",
-                    json_escape(meta.string(pd.name_index)),
-                    json_escape(&registry.name_of_index(pd.type_index)),
-                    registry
-                        .type_at(pd.type_index)
-                        .map(|t| t.byref)
-                        .unwrap_or(false)
-                );
+                if md.slot != u16::MAX {
+                    let _ = write!(buf, ",\"slot\":{}", md.slot);
+                }
+                buf.push_str(",\"params\":[");
+                for j in 0..md.parameter_count as i32 {
+                    let Some(pd) = meta.parameter_defs.get((md.parameter_start + j) as usize)
+                    else {
+                        continue;
+                    };
+                    if j > 0 {
+                        buf.push(',');
+                    }
+                    let _ = write!(
+                        buf,
+                        "{{\"name\":\"{}\",\"type\":\"{}\",\"byRef\":{}}}",
+                        json_escape(meta.string(pd.name_index)),
+                        json_escape(&registry.name_of_index(pd.type_index)),
+                        registry
+                            .type_at(pd.type_index)
+                            .map(|t| t.byref)
+                            .unwrap_or(false)
+                    );
+                }
+                buf.push_str("]}");
+                method_total += 1;
             }
-            buf.push_str("]}");
-            method_total += 1;
-        }
-        buf.push(']');
+            buf.push(']');
 
-        buf.push('}');
-        if buf.len() > (1 << 16) {
-            g(&mut w, &buf)?;
-            buf.clear();
+            buf.push('}');
+            if buf.len() > (1 << 16) {
+                g(&mut w, &buf)?;
+                buf.clear();
+            }
         }
-    }
-    buf.push_str("\n  ]\n}\n");
-    g(&mut w, &buf)?;
-    w.flush().map_err(|e| e.to_string())?;
+        buf.push_str("\n  ]\n}\n");
+        g(&mut w, &buf)?;
+        Ok(method_total)
+    })?;
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Ok((method_total, size as usize))
 }
@@ -579,11 +863,14 @@ pub fn write_sdk(
     build: Option<&crate::buildinfo::BuildInfo>,
 ) -> Result<SdkStats, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-    let build_path = out_dir.join("build.json");
-    match std::fs::remove_file(&build_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("remove {}: {e}", build_path.display())),
+    invalidate_build_info(out_dir)?;
+    for (dir, kind) in [
+        (out_dir.to_path_buf(), OutputKind::Extras),
+        (out_dir.join("cs"), OutputKind::Cs),
+        (out_dir.join("re"), OutputKind::Extras),
+        (out_dir.join("hooks"), OutputKind::Extras),
+    ] {
+        GeneratedFiles::load(&dir, kind)?.clear(&dir)?;
     }
     let rows = collect(meta, registry);
     let mut stats = SdkStats::default();
@@ -620,12 +907,9 @@ pub fn write_sdk(
     ));
 
     if let Some(b) = build {
-        std::fs::write(&build_path, b.to_json())
-            .map_err(|e| format!("write {}: {e}", build_path.display()))?;
-        stats.files.push((
-            "build.json".into(),
-            std::fs::metadata(&build_path).map(|m| m.len()).unwrap_or(0),
-        ));
+        stats
+            .files
+            .push(("build.json".into(), write_build_info(out_dir, b)?));
     }
 
     Ok(stats)
@@ -634,6 +918,203 @@ pub fn write_sdk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "muvdump-sdk-audit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn empty_metadata() -> Metadata {
+        let mut bytes = vec![0; 256];
+        bytes[..4].copy_from_slice(&crate::metadata::MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&31i32.to_le_bytes());
+        Metadata::from_bytes(bytes).unwrap()
+    }
+
+    fn build_info() -> crate::buildinfo::BuildInfo {
+        crate::buildinfo::BuildInfo {
+            build_id: "synthetic".into(),
+            metadata_sha256: "0".repeat(64),
+            metadata_bytes: 256,
+            metadata_version: 31,
+            binary_sha256: "1".repeat(64),
+            binary_bytes: 0,
+            pe_timestamp: 0,
+            images: 0,
+            type_definitions: 0,
+            methods: 0,
+            code_registration: 0,
+            metadata_registration: 0,
+            meta_path: "metadata.dat".into(),
+            asm_path: "GameAssembly.dll".into(),
+        }
+    }
+
+    #[test]
+    fn atomic_outputs_preserve_previous_bytes_and_remove_failed_temps() {
+        let temp = TempDir::new();
+        let path = temp.0.join("result.json");
+        std::fs::write(&path, "previous").unwrap();
+        let failed: Result<(), String> = write_atomic_with(&path, |w| {
+            w.write_all(b"partial new data").unwrap();
+            Err("synthetic write failure".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 1);
+        let blocked = temp.0.join("blocked.json");
+        assert!(write_atomic_with(&blocked, |w| {
+            w.write_all(b"complete data").unwrap();
+            std::fs::create_dir(&blocked).unwrap();
+            Ok(())
+        })
+        .is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 2);
+        write_atomic(&path, b"replacement").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn completion_is_deferred_until_extras_succeed() {
+        let temp = TempDir::new();
+        let meta = empty_metadata();
+        let registry = TypeRegistry::build(&meta, None);
+        let build = build_info();
+        write_build_info(&temp.0, &build).unwrap();
+        let stats = write_sdk(&meta, &registry, &temp.0, None).unwrap();
+        assert!(!stats.files.iter().any(|(name, _)| name == "build.json"));
+        assert!(!temp.0.join("build.json").exists());
+        std::fs::create_dir(temp.0.join("ida.py")).unwrap();
+        assert!(crate::export::write_ida_py(&temp.0.join("ida.py")).is_err());
+        assert!(!temp.0.join("build.json").exists());
+        std::fs::remove_dir(temp.0.join("ida.py")).unwrap();
+        crate::export::write_ida_py(&temp.0.join("ida.py")).unwrap();
+        let bytes = write_build_info(&temp.0, &build).unwrap();
+        let marker = std::fs::read_to_string(temp.0.join("build.json")).unwrap();
+        assert_eq!(bytes, marker.len() as u64);
+        assert_eq!(
+            crate::json::parse(&marker)
+                .unwrap()
+                .get("buildId")
+                .unwrap()
+                .as_str(),
+            Some("synthetic")
+        );
+        invalidate_build_info(&temp.0).unwrap();
+        invalidate_build_info(&temp.0).unwrap();
+        std::fs::create_dir(temp.0.join("build.json")).unwrap();
+        assert!(write_build_info(&temp.0, &build).is_err());
+        assert!(temp.0.join("build.json").is_dir());
+        assert!(!std::fs::read_dir(&temp.0).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+    }
+
+    #[test]
+    fn core_rerun_clears_only_hash_owned_full_exports() {
+        let temp = TempDir::new();
+        let meta = empty_metadata();
+        let registry = TypeRegistry::build(&meta, None);
+        write_sdk(&meta, &registry, &temp.0, Some(&build_info())).unwrap();
+        crate::export::write_string_literals(&meta, &temp.0.join("stringliterals.json")).unwrap();
+        std::fs::create_dir(temp.0.join("re")).unwrap();
+        crate::export::write_ida_py(&temp.0.join("re/ida.py")).unwrap();
+        for (dir, kind, name) in [
+            (temp.0.join("cs"), OutputKind::Cs, "Removed.cs"),
+            (temp.0.join("hooks"), OutputKind::Extras, "hooks.cs"),
+        ] {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(name), "generated").unwrap();
+            GeneratedFiles::load(&dir, kind)
+                .unwrap()
+                .record(&dir, name)
+                .unwrap();
+        }
+        for name in ["notes.txt", "re/manual.py", "cs/User.cs", "hooks/User.cs"] {
+            std::fs::write(temp.0.join(name), "user data").unwrap();
+        }
+        write_sdk(&meta, &registry, &temp.0, None).unwrap();
+        for name in [
+            "build.json",
+            "stringliterals.json",
+            "re/ida.py",
+            "cs/Removed.cs",
+            "hooks/hooks.cs",
+        ] {
+            assert!(!temp.0.join(name).exists(), "stale {name}");
+        }
+        for name in ["notes.txt", "re/manual.py", "cs/User.cs", "hooks/User.cs"] {
+            assert_eq!(
+                std::fs::read_to_string(temp.0.join(name)).unwrap(),
+                "user data"
+            );
+        }
+        crate::export::write_ida_py(&temp.0.join("ida.py")).unwrap();
+        crate::export::write_ghidra_py(&temp.0.join("ghidra.py")).unwrap();
+        std::fs::write(temp.0.join("ida.py"), "user edited output").unwrap();
+        write_build_info(&temp.0, &build_info()).unwrap();
+        let error = write_sdk(&meta, &registry, &temp.0, Some(&build_info())).unwrap_err();
+        assert!(error.contains("preserving"));
+        assert!(!temp.0.join("build.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("ida.py")).unwrap(),
+            "user edited output"
+        );
+        assert!(temp.0.join("ghidra.py").exists());
+    }
+
+    #[test]
+    fn ownership_manifests_reject_paths_wrong_scopes_and_case_duplicates() {
+        let temp = TempDir::new();
+        std::fs::write(temp.0.join("User.cs"), "user data").unwrap();
+        let hash = crate::hash::sha256_hex(b"user data");
+        let path = GeneratedFiles::path(&temp.0, OutputKind::Cs);
+        for name in [
+            "../User.cs",
+            "sub/User.cs",
+            "sub\\User.cs",
+            "C:User.cs",
+            "User.dll",
+            "",
+        ] {
+            let json = format!("{{\"format\":\"muvdump-generated-v1\",\"scope\":\"cs\",\"files\":[{{\"name\":{},\"sha256\":\"{hash}\"}}]}}", crate::json::quote(name));
+            std::fs::write(&path, json).unwrap();
+            assert!(
+                GeneratedFiles::load(&temp.0, OutputKind::Cs).is_err(),
+                "accepted {name}"
+            );
+        }
+        for json in [
+            format!("{{\"format\":\"muvdump-generated-v1\",\"scope\":\"cs\",\"files\":[{{\"name\":\"User.cs\",\"sha256\":\"{hash}\"}},{{\"name\":\"user.cs\",\"sha256\":\"{hash}\"}}]}}"),
+            "{\"format\":\"muvdump-generated-v1\",\"scope\":\"dummydll\",\"files\":[]}".into(),
+            "{\"format\":\"muvdump-generated-v1\",\"scope\":\"cs\",\"files\":[{\"name\":\"User.cs\",\"sha256\":\"bad\"}]}".into(),
+        ] {
+            std::fs::write(&path, json).unwrap();
+            assert!(GeneratedFiles::load(&temp.0, OutputKind::Cs).is_err());
+        }
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("User.cs")).unwrap(),
+            "user data"
+        );
+    }
 
     #[test]
     fn identifiers_escape_keywords_in_both_languages() {

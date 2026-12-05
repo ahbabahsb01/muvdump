@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::metadata::Metadata;
 use crate::registrations::Registrations;
-use crate::sdk::sanitize_ident;
+use crate::sdk::{record_extra, sanitize_ident, GeneratedFiles, OutputKind};
 use crate::types::TypeRegistry;
 
 fn json_escape(s: &str) -> String {
@@ -32,24 +32,24 @@ fn json_escape(s: &str) -> String {
 // ---------------------------------------------------------------- strings ----
 
 pub fn write_string_literals(meta: &Metadata, path: &Path) -> Result<usize, String> {
-    let file =
-        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = std::io::BufWriter::new(file);
-    w.write_all(b"[\n").map_err(|e| e.to_string())?;
-    let mut count = 0usize;
-    for i in 0..meta.string_literals.len() {
-        let Some(s) = meta.string_literal(i) else {
-            continue;
-        };
-        if count > 0 {
-            w.write_all(b",\n").map_err(|e| e.to_string())?;
+    let count = crate::sdk::write_atomic_with(path, |w| {
+        w.write_all(b"[\n").map_err(|e| e.to_string())?;
+        let mut count = 0usize;
+        for i in 0..meta.string_literals.len() {
+            let Some(s) = meta.string_literal(i) else {
+                continue;
+            };
+            if count > 0 {
+                w.write_all(b",\n").map_err(|e| e.to_string())?;
+            }
+            let line = format!("  {{\"index\":{i},\"value\":\"{}\"}}", json_escape(s));
+            w.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+            count += 1;
         }
-        let line = format!("  {{\"index\":{i},\"value\":\"{}\"}}", json_escape(s));
-        w.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-        count += 1;
-    }
-    w.write_all(b"\n]\n").map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())?;
+        w.write_all(b"\n]\n").map_err(|e| e.to_string())?;
+        Ok(count)
+    })?;
+    record_extra(path)?;
     Ok(count)
 }
 
@@ -100,36 +100,36 @@ pub fn collect_addresses(
 }
 
 pub fn write_addresses_json(entries: &[AddressEntry], path: &Path) -> Result<u64, String> {
-    let file =
-        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = std::io::BufWriter::new(file);
-    w.write_all(b"[\n").map_err(|e| e.to_string())?;
-    let mut buf = String::new();
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            buf.push_str(",\n");
-        }
-        let _ = write!(
-            buf,
-            "  {{\"type\":\"{}\",\"method\":\"{}\",\"rva\":{},\"va\":{},\"slot\":{}}}",
-            json_escape(&e.ty),
-            json_escape(&e.method),
-            e.rva,
-            e.va,
-            if e.slot == u16::MAX {
-                -1
-            } else {
-                e.slot as i32
+    crate::sdk::write_atomic_with(path, |w| {
+        w.write_all(b"[\n").map_err(|e| e.to_string())?;
+        let mut buf = String::new();
+        for (i, e) in entries.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(",\n");
             }
-        );
-        if buf.len() > (1 << 16) {
-            w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
-            buf.clear();
+            let _ = write!(
+                buf,
+                "  {{\"type\":\"{}\",\"method\":\"{}\",\"rva\":{},\"va\":{},\"slot\":{}}}",
+                json_escape(&e.ty),
+                json_escape(&e.method),
+                e.rva,
+                e.va,
+                if e.slot == u16::MAX {
+                    -1
+                } else {
+                    e.slot as i32
+                }
+            );
+            if buf.len() > (1 << 16) {
+                w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+                buf.clear();
+            }
         }
-    }
-    buf.push_str("\n]\n");
-    w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())?;
+        buf.push_str("\n]\n");
+        w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    record_extra(path)?;
     Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
 }
 
@@ -151,7 +151,8 @@ pub fn write_addresses_h(entries: &[AddressEntry], path: &Path) -> Result<u64, S
         );
     }
     out.push_str("}}\n");
-    std::fs::write(path, &out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::sdk::write_atomic(path, out.as_bytes())?;
+    record_extra(path)?;
     Ok(out.len() as u64)
 }
 
@@ -192,14 +193,48 @@ pub fn find_by_address(meta: &Metadata, reg: &Registrations, addr: u64) -> Vec<S
 
 // ------------------------------------------------------------- C# stubs ------
 
-fn cs_children_map(meta: &Metadata, registry: &TypeRegistry) -> Vec<Vec<usize>> {
+fn cs_children_map(meta: &Metadata, registry: &TypeRegistry) -> Result<Vec<Vec<usize>>, String> {
     let mut map = vec![Vec::new(); meta.type_defs.len()];
-    for i in 0..meta.type_defs.len() {
-        if let Some(outer) = registry.declaring_type_def(i) {
+    let parents: Vec<_> = (0..map.len())
+        .map(|i| registry.declaring_type_def(i))
+        .collect();
+    let mut depth = vec![0usize; map.len()];
+    let mut visiting = vec![false; map.len()];
+    for i in 0..map.len() {
+        let mut chain = Vec::new();
+        let mut current = Some(i);
+        let mut outer_depth = 0;
+        while let Some(ti) = current {
+            if ti >= map.len() {
+                return Err(format!("invalid declaring type for type {i}"));
+            }
+            if visiting[ti] {
+                return Err(format!("cyclic declaring types at type {ti}"));
+            }
+            if depth[ti] != 0 {
+                outer_depth = depth[ti];
+                break;
+            }
+            if chain.len() >= 64 {
+                return Err("C# stub nesting exceeds 64 types".into());
+            }
+            visiting[ti] = true;
+            chain.push(ti);
+            current = parents[ti];
+        }
+        for ti in chain.into_iter().rev() {
+            outer_depth += 1;
+            if outer_depth > 64 {
+                return Err("C# stub nesting exceeds 64 types".into());
+            }
+            depth[ti] = outer_depth;
+            visiting[ti] = false;
+        }
+        if let Some(outer) = parents[i] {
             map[outer].push(i);
         }
     }
-    map
+    Ok(map)
 }
 
 /// C# identifier: letters/digits/underscore only, must not start with a digit.
@@ -466,10 +501,18 @@ pub fn write_cs_stubs(
     dir: &Path,
 ) -> Result<(usize, u64), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let children = cs_children_map(meta, registry);
+    let children = cs_children_map(meta, registry)?;
+    let mut generated = GeneratedFiles::load(dir, OutputKind::Cs)?;
+    generated.clear(dir)?;
     let mut files = 0usize;
     let mut bytes = 0u64;
     let mut used_names = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("list {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("list {}: {e}", dir.display()))?;
+        if let Some(name) = entry.file_name().to_str() {
+            used_names.insert(name.to_ascii_lowercase());
+        }
+    }
     for image in &meta.image_defs {
         let image_name = meta.string(image.name_index);
         let file_name = image_file_name(image_name, &mut used_names);
@@ -524,7 +567,8 @@ pub fn write_cs_stubs(
         }
 
         let path = dir.join(&file_name);
-        std::fs::write(&path, &out).map_err(|e| format!("write {}: {e}", path.display()))?;
+        crate::sdk::write_atomic(&path, out.as_bytes())?;
+        generated.record(dir, &file_name)?;
         files += 1;
         bytes += out.len() as u64;
     }
@@ -572,8 +616,8 @@ fn image_file_name(image: &str, used: &mut std::collections::HashSet<String>) ->
 
 // ------------------------------------------------------- RE export ----------
 
-fn re_method_name(meta: &Metadata, ti: usize, mi: usize) -> String {
-    let ty = meta.type_name(ti);
+fn re_method_name(meta: &Metadata, registry: &TypeRegistry, ti: usize, mi: usize) -> String {
+    let ty = registry.qualified_name(ti);
     let md = &meta.method_defs[mi];
     let sep = if meta.string(md.name_index).starts_with(".ctor")
         || meta.string(md.name_index).starts_with(".cctor")
@@ -591,94 +635,98 @@ pub fn write_script_json(
     reg: &Registrations,
     path: &Path,
 ) -> Result<u64, String> {
-    let file =
-        std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = std::io::BufWriter::new(file);
-    w.write_all(b"{\n\"ScriptMethod\":[\n")
-        .map_err(|e| e.to_string())?;
-    let mut buf = String::new();
-    let mut first = true;
-    for (ti, td) in meta.type_defs.iter().enumerate() {
-        let Some(image) = meta.image_of_type(ti) else {
-            continue;
-        };
-        for m in td.method_start..td.method_start + td.method_count as i32 {
-            let Some(md) = meta.method_defs.get(m as usize) else {
+    crate::sdk::write_atomic_with(path, |w| {
+        w.write_all(b"{\n\"ScriptMethod\":[\n")
+            .map_err(|e| e.to_string())?;
+        let mut buf = String::new();
+        let mut first = true;
+        for (ti, td) in meta.type_defs.iter().enumerate() {
+            let Some(image) = meta.image_of_type(ti) else {
                 continue;
             };
-            let Some(va) = reg.method_pointer_for_token(image, md.token) else {
-                continue;
-            };
-            if va == 0 {
-                continue;
+            for m in td.method_start..td.method_start + td.method_count as i32 {
+                let Some(md) = meta.method_defs.get(m as usize) else {
+                    continue;
+                };
+                let Some(va) = reg.method_pointer_for_token(image, md.token) else {
+                    continue;
+                };
+                if va == 0 {
+                    continue;
+                }
+                if !first {
+                    buf.push_str(",\n");
+                }
+                first = false;
+                let _ = write!(
+                    buf,
+                    "{{\"Address\":{va},\"Name\":\"{}\"}}",
+                    json_escape(&re_method_name(meta, registry, ti, m as usize))
+                );
+                if buf.len() > (1 << 16) {
+                    w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+                    buf.clear();
+                }
             }
+        }
+        buf.push_str("\n],\n\"ScriptMetadata\":[\n");
+        w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+        buf.clear();
+
+        // metadata: type/field names (no addresses; informational)
+        let mut first = true;
+        for ti in 0..meta.type_defs.len() {
             if !first {
                 buf.push_str(",\n");
             }
             first = false;
             let _ = write!(
                 buf,
-                "{{\"Address\":{va},\"Name\":\"{}\"}}",
-                json_escape(&re_method_name(meta, ti, m as usize))
+                "{{\"Name\":\"{}\"}}",
+                json_escape(&registry.qualified_name(ti))
             );
             if buf.len() > (1 << 16) {
                 w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
                 buf.clear();
             }
         }
-    }
-    buf.push_str("\n],\n\"ScriptMetadata\":[\n");
-    w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
-    buf.clear();
+        buf.push_str("\n],\n\"ScriptFields\":[\n");
+        w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+        buf.clear();
 
-    // metadata: type/field names (no addresses; informational)
-    let mut first = true;
-    for ti in 0..meta.type_defs.len() {
-        if !first {
-            buf.push_str(",\n");
-        }
-        first = false;
-        let _ = write!(buf, "{{\"Name\":\"{}\"}}", json_escape(&meta.type_name(ti)));
-        if buf.len() > (1 << 16) {
-            w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
-            buf.clear();
-        }
-    }
-    buf.push_str("\n],\n\"ScriptFields\":[\n");
-    w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
-    buf.clear();
-
-    // field offsets per type (for ghidra_struct.py)
-    let mut first = true;
-    for (ti, td) in meta.type_defs.iter().enumerate() {
-        for k in 0..td.field_count as usize {
-            let fi = td.field_start as usize + k;
-            let Some(fd) = meta.field_defs.get(fi) else {
-                continue;
-            };
-            let Some(off) = registry.field_offset(ti, k) else {
-                continue;
-            };
-            if !first {
-                buf.push_str(",\n");
-            }
-            first = false;
-            let _ = write!(
-                buf,
-                "{{\"Type\":\"{}\",\"Name\":\"{}\",\"Offset\":{}}}",
-                json_escape(&meta.type_name(ti)),
-                json_escape(meta.string(fd.name_index)),
-                off
-            );
-            if buf.len() > (1 << 16) {
-                w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
-                buf.clear();
+        // field offsets per type (for ghidra_struct.py)
+        let mut first = true;
+        for (ti, td) in meta.type_defs.iter().enumerate() {
+            for k in 0..td.field_count as usize {
+                let fi = td.field_start as usize + k;
+                let Some(fd) = meta.field_defs.get(fi) else {
+                    continue;
+                };
+                let Some(off) = registry.field_offset(ti, k) else {
+                    continue;
+                };
+                if !first {
+                    buf.push_str(",\n");
+                }
+                first = false;
+                let _ = write!(
+                    buf,
+                    "{{\"Type\":\"{}\",\"Name\":\"{}\",\"Offset\":{}}}",
+                    json_escape(&registry.qualified_name(ti)),
+                    json_escape(meta.string(fd.name_index)),
+                    off
+                );
+                if buf.len() > (1 << 16) {
+                    w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+                    buf.clear();
+                }
             }
         }
-    }
-    buf.push_str("\n]\n}\n");
-    w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())?;
+        buf.push_str("\n]\n}\n");
+        w.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    record_extra(path)?;
     Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
 }
 
@@ -700,7 +748,8 @@ for item in data.get("ScriptMethod", []):
         count += 1
 print("muvdump: renamed %d methods" % count)
 "#;
-    std::fs::write(path, script).map_err(|e| format!("write {}: {e}", path.display()))
+    crate::sdk::write_atomic(path, script.as_bytes())?;
+    record_extra(path)
 }
 
 pub fn write_ghidra_py(path: &Path) -> Result<(), String> {
@@ -725,7 +774,8 @@ for item in data.get("ScriptMethod", []):
         count += 1
 print("muvdump: renamed %d functions" % count)
 "#;
-    std::fs::write(path, script).map_err(|e| format!("write {}: {e}", path.display()))
+    crate::sdk::write_atomic(path, script.as_bytes())?;
+    record_extra(path)
 }
 
 fn c_type(registry: &TypeRegistry, index: i32) -> String {
@@ -809,7 +859,8 @@ pub fn write_il2cpp_h(
         }
         out.push_str("};\n\n");
     }
-    std::fs::write(path, &out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::sdk::write_atomic(path, out.as_bytes())?;
+    record_extra(path)?;
     Ok(out.len() as u64)
 }
 
@@ -920,17 +971,36 @@ pub fn write_hooks(
     let mut cs =
         String::from("// <auto-generated> muvdump - hook targets\nnamespace MuvSdk.Hooks\n{\n");
     let mut h = String::from("// <auto-generated> muvdump - hook targets (RVA)\n#pragma once\n#include <cstdint>\n\nnamespace muvsdk { namespace hooks {\n");
-    for (ty, members) in &groups {
-        let cls = sanitize_ident(ty);
+    let type_names: Vec<_> = groups.iter().map(|(ty, _)| ty.as_str()).collect();
+    let class_ids = crate::sdk::unique_member_ids(&type_names, "");
+    for ((_, members), cls) in groups.iter().zip(class_ids) {
         let _ = writeln!(cs, "    public static class {cls}\n    {{");
         let _ = writeln!(h, "namespace {cls} {{");
-        let mut used_cs = std::collections::HashSet::new();
-        let mut used_h = std::collections::HashSet::new();
+        let mut used_cs = std::collections::HashSet::from([cls.clone()]);
+        let mut used_h = std::collections::HashSet::from([cls.clone()]);
         for &i in members {
             let e = &entries[i];
             let id_cs = ident_for(members, e, &mut used_cs);
             let id_h = ident_for(members, e, &mut used_h);
-            let _ = writeln!(cs, "        public const int {id_cs} = 0x{:X};", e.rva);
+            // C# does not inherit Finalize as a normal member, so it needs no `new`.
+            let shadow = if matches!(
+                id_cs.as_str(),
+                "ToString"
+                    | "Equals"
+                    | "GetHashCode"
+                    | "GetType"
+                    | "ReferenceEquals"
+                    | "MemberwiseClone"
+            ) {
+                "new "
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                cs,
+                "        public {shadow}const int {id_cs} = unchecked((int)0x{:X});",
+                e.rva
+            );
             let _ = writeln!(
                 h,
                 "constexpr std::uintptr_t {id_h} = 0x{:X}; // {:#x}",
@@ -963,9 +1033,12 @@ pub fn write_hooks(
     let cs_path = dir.join("hooks.cs");
     let h_path = dir.join("hooks.h");
     let js_path = dir.join("hooks.json");
-    std::fs::write(&cs_path, &cs).map_err(|e| e.to_string())?;
-    std::fs::write(&h_path, &h).map_err(|e| e.to_string())?;
-    std::fs::write(&js_path, &js).map_err(|e| e.to_string())?;
+    crate::sdk::write_atomic(&cs_path, cs.as_bytes())?;
+    record_extra(&cs_path)?;
+    crate::sdk::write_atomic(&h_path, h.as_bytes())?;
+    record_extra(&h_path)?;
+    crate::sdk::write_atomic(&js_path, js.as_bytes())?;
+    record_extra(&js_path)?;
     Ok((
         entries.len(),
         cs.len() as u64,
@@ -1008,7 +1081,8 @@ for tname, fields in by_type.items():
     count += 1
 print("muvdump: created %d structures" % count)
 "#;
-    std::fs::write(path, script).map_err(|e| format!("write {}: {e}", path.display()))
+    crate::sdk::write_atomic(path, script.as_bytes())?;
+    record_extra(path)
 }
 
 /// Write a csproj that compiles all `.cs` in `dir` into one assembly.
@@ -1055,6 +1129,7 @@ const DUMMYDLL_CSPROJ: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
 const DUMMYDLL_PROGRAM: &str = r#"using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Mono.Cecil;
@@ -1064,12 +1139,21 @@ class MuvDummy
 {
     static int Main(string[] args)
     {
+        try { return Run(args); }
+        catch (Exception e) { Console.Error.WriteLine("muvdump: " + e.Message); return 1; }
+    }
+
+    static int Run(string[] args)
+    {
         string root = args.Length > 0 ? args[0] : Directory.GetCurrentDirectory();
         string schemaPath = Path.Combine(root, "schema.json");
         string outDir = Path.Combine(root, "DummyDll");
         Directory.CreateDirectory(outDir);
+        var generated = LoadGenerated(outDir);
+        ClearGenerated(outDir, generated);
 
         using var doc = JsonDocument.Parse(File.ReadAllText(schemaPath));
+        ValidateSchema(doc.RootElement);
         var classes = doc.RootElement.GetProperty("classes");
 
         var byImage = new Dictionary<string, List<JsonElement>>();
@@ -1083,19 +1167,27 @@ class MuvDummy
 
         int ok = 0, skipped = 0, failed = 0;
         var usedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string entry in Directory.EnumerateFileSystemEntries(outDir)) usedFiles.Add(Path.GetFileName(entry));
         var written = new List<string>();
         foreach (var kv in byImage)
         {
             string nm = Path.GetFileNameWithoutExtension(kv.Key);
             if (IsBcl(nm)) { skipped++; continue; }
+            string temp = Path.Combine(outDir, ".muvdump-" + Guid.NewGuid().ToString("N") + ".tmp");
             try
             {
                 string outputPath = Path.Combine(outDir, ImageFileName(nm, usedFiles));
-                BuildImage(kv.Key, kv.Value, outputPath);
+                BuildImage(kv.Key, kv.Value, temp);
+                using (var check = AssemblyDefinition.ReadAssembly(temp, new ReaderParameters { ReadingMode = ReadingMode.Immediate })) { }
+                if (File.Exists(outputPath)) RequireRegularFile(outputPath);
+                File.Move(temp, outputPath, true);
+                generated.Add(Path.GetFileName(outputPath), FileHash(outputPath));
+                SaveGenerated(outDir, generated);
                 written.Add(outputPath);
                 ok++;
             }
             catch (Exception e) { failed++; Console.Error.WriteLine("failed " + kv.Key + ": " + e.Message); }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
         }
 
         int verified = 0, bad = 0;
@@ -1108,6 +1200,127 @@ class MuvDummy
         return failed == 0 && bad == 0 && ok > 0 ? 0 : 1;
     }
 
+    static void ValidateSchema(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("classes", out var classes)
+            || classes.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("schema must contain a classes array");
+        foreach (var c in classes.EnumerateArray())
+        {
+            if (c.ValueKind != JsonValueKind.Object
+                || (!HasName(c, "fullName") && !HasName(c, "name")))
+                throw new InvalidDataException("schema class requires a nonempty name or fullName");
+            foreach (string key in new[] { "fullName", "name", "image", "kind" })
+                if (c.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.String)
+                    throw new InvalidDataException("schema class " + key + " must be a string");
+            if (c.TryGetProperty("kind", out var kind) && kind.GetString() is not ("class" or "struct" or "enum" or "interface"))
+                throw new InvalidDataException("invalid schema class kind");
+            foreach (string key in new[] { "fields", "methods", "properties" })
+            {
+                if (!c.TryGetProperty(key, out var members)) continue;
+                if (members.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException("schema " + key + " must be an array");
+                foreach (var member in members.EnumerateArray())
+                {
+                    if (member.ValueKind != JsonValueKind.Object || !member.TryGetProperty("name", out var name)
+                        || name.ValueKind != JsonValueKind.String)
+                        throw new InvalidDataException("schema member requires a string name");
+                    if (member.TryGetProperty("static", out var stat) && stat.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        throw new InvalidDataException("schema static flag must be boolean");
+                }
+            }
+        }
+    }
+
+    static bool HasName(JsonElement item, string key)
+    {
+        return item.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+            && !string.IsNullOrEmpty(value.GetString());
+    }
+
+    const string Manifest = ".muvdump-dummydll.json";
+
+    static void RequireRegularFile(string path)
+    {
+        if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            throw new IOException("not a regular generated file: " + path);
+    }
+
+    static bool DllFileName(string name)
+    {
+        if (!name.EndsWith(".dll", StringComparison.Ordinal) || name.Length <= 4) return false;
+        foreach (char c in name.Substring(0, name.Length - 4))
+            if (!(c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_')) return false;
+        return true;
+    }
+
+    static string FileHash(string path)
+    {
+        return Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+    }
+
+    static Dictionary<string, string> LoadGenerated(string dir)
+    {
+        if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("not a regular output directory: " + dir);
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string path = Path.Combine(dir, Manifest);
+        if (Directory.Exists(path)) throw new IOException("not a regular output manifest: " + path);
+        if (!File.Exists(path)) return files;
+        RequireRegularFile(path);
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        var root = doc.RootElement;
+        if (root.GetProperty("format").GetString() != "muvdump-generated-v1"
+            || root.GetProperty("scope").GetString() != "dummydll")
+            throw new InvalidDataException("invalid generated-file manifest: " + path);
+        foreach (var file in root.GetProperty("files").EnumerateArray())
+        {
+            string name = file.GetProperty("name").GetString();
+            string hash = file.GetProperty("sha256").GetString();
+            if (name == null || !DllFileName(name) || hash == null || hash.Length != 64)
+                throw new InvalidDataException("invalid generated-file manifest: " + path);
+            foreach (char c in hash)
+                if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                    throw new InvalidDataException("invalid generated-file hash: " + path);
+            files.Add(name, hash);
+        }
+        return files;
+    }
+
+    static void SaveGenerated(string dir, Dictionary<string, string> generated)
+    {
+        var files = new List<object>();
+        foreach (var item in generated) files.Add(new { name = item.Key, sha256 = item.Value });
+        string path = Path.Combine(dir, Manifest);
+        string temp = Path.Combine(dir, ".muvdump-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            File.WriteAllText(temp, JsonSerializer.Serialize(new { format = "muvdump-generated-v1", scope = "dummydll", files }), new UTF8Encoding(false));
+            File.Move(temp, path, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    static void ClearGenerated(string dir, Dictionary<string, string> generated)
+    {
+        var remove = new List<string>();
+        foreach (var item in generated)
+        {
+            string path = Path.Combine(dir, item.Key);
+            try { RequireRegularFile(path); }
+            catch (FileNotFoundException) { continue; }
+            if (FileHash(path) != item.Value)
+                throw new IOException("generated output was modified; preserving " + path + " (use a different output directory)");
+            remove.Add(path);
+        }
+        foreach (string path in remove) File.Delete(path);
+        if (generated.Count != 0)
+        {
+            generated.Clear();
+            SaveGenerated(dir, generated);
+        }
+    }
+
     static bool IsBcl(string n)
     {
         return n == "mscorlib" || n == "netstandard" || n == "System"
@@ -1116,7 +1329,10 @@ class MuvDummy
 
     static string ImageFileName(string name, HashSet<string> used)
     {
-        string stem = Sanitize(name);
+        var safe = new StringBuilder();
+        foreach (char c in name) safe.Append(c <= 127 && (char.IsLetterOrDigit(c) || c == '_') ? c : '_');
+        string stem = safe.Length == 0 ? "_" : safe.ToString();
+        if (char.IsDigit(stem[0])) stem = "_" + stem;
         string upper = stem.ToUpperInvariant();
         if (upper is "CON" or "PRN" or "AUX" or "NUL"
             or "COM1" or "COM2" or "COM3" or "COM4" or "COM5" or "COM6" or "COM7" or "COM8" or "COM9"
@@ -1233,6 +1449,9 @@ class MuvDummy
 
 /// Write the Cecil-based DummyDll builder project (and its csproj) into `dir`.
 pub fn write_dummydll_builder(dir: &Path) -> Result<(), String> {
+    // A prepared schema/builder is not a completed assembly export.
+    let output = dir.join("DummyDll");
+    GeneratedFiles::load(&output, OutputKind::DummyDll)?.clear(&output)?;
     let build = dir.join("build");
     std::fs::create_dir_all(&build).map_err(|e| format!("create {}: {e}", build.display()))?;
     std::fs::write(build.join("build.csproj"), DUMMYDLL_CSPROJ)
@@ -1264,6 +1483,289 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn empty_metadata() -> Metadata {
+        let mut bytes = vec![0; 256];
+        bytes[..4].copy_from_slice(&crate::metadata::MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&31i32.to_le_bytes());
+        Metadata::from_bytes(bytes).unwrap()
+    }
+
+    fn add_image(meta: &mut Metadata, name: &str) {
+        let name_index = (meta.bytes.len() - 256) as u32;
+        meta.bytes.extend_from_slice(name.as_bytes());
+        meta.bytes.push(0);
+        meta.header.string.offset = 256;
+        meta.header.string.size = (meta.bytes.len() - 256) as u32;
+        meta.image_defs.push(crate::metadata::ImageDef {
+            name_index,
+            assembly_index: -1,
+            type_start: 0,
+            type_count: 0,
+            exported_type_start: 0,
+            exported_type_count: 0,
+            entry_point_index: -1,
+            token: 0,
+            custom_attribute_start: 0,
+            custom_attribute_count: 0,
+        });
+    }
+
+    fn type_def(index: usize, parent: i32) -> crate::metadata::TypeDef {
+        crate::metadata::TypeDef {
+            name_index: 0,
+            namespace_index: 0,
+            byval_type_index: index as i32,
+            declaring_type_index: parent,
+            parent_index: -1,
+            element_type_index: -1,
+            generic_container_index: -1,
+            flags: 0,
+            field_start: 0,
+            method_start: 0,
+            event_start: 0,
+            property_start: 0,
+            nested_types_start: 0,
+            interfaces_start: 0,
+            vtable_start: 0,
+            interface_offsets_start: 0,
+            method_count: 0,
+            property_count: 0,
+            field_count: 0,
+            event_count: 0,
+            nested_type_count: 0,
+            vtable_count: 0,
+            interfaces_count: 0,
+            interface_offsets_count: 0,
+            bitfield: 0,
+            token: 0,
+        }
+    }
+
+    #[test]
+    fn cs_reruns_prune_removed_images_and_preserve_unowned_collisions() {
+        let temp = TempDir::new();
+        let mut meta = empty_metadata();
+        add_image(&mut meta, "Gone.dll");
+        add_image(&mut meta, "Kept.dll");
+        let dir = temp.0.join("cs");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Kept.cs"), "user data").unwrap();
+        std::fs::write(dir.join("notes.txt"), "notes").unwrap();
+        write_cs_stubs(&meta, &TypeRegistry::build(&meta, None), &dir).unwrap();
+        assert!(dir.join("Gone.cs").exists());
+        assert!(dir.join("Kept_1.cs").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Kept.cs")).unwrap(),
+            "user data"
+        );
+        meta.image_defs.remove(0);
+        write_cs_stubs(&meta, &TypeRegistry::build(&meta, None), &dir).unwrap();
+        assert!(!dir.join("Gone.cs").exists());
+        assert!(dir.join("Kept_1.cs").exists());
+        assert!(!dir.join("Kept_2.cs").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Kept.cs")).unwrap(),
+            "user data"
+        );
+        std::fs::write(dir.join("Kept_1.cs"), "edited generated output").unwrap();
+        meta.image_defs.clear();
+        let error = write_cs_stubs(&meta, &TypeRegistry::build(&meta, None), &dir).unwrap_err();
+        assert!(error.contains("preserving"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Kept_1.cs")).unwrap(),
+            "edited generated output"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "notes"
+        );
+    }
+
+    #[test]
+    fn cs_declaring_cycles_and_excessive_depth_fail_without_recursive_emission() {
+        let temp = TempDir::new();
+        let mut meta = empty_metadata();
+        for parents in [vec![0], vec![1, 0]] {
+            meta.type_defs = parents
+                .into_iter()
+                .enumerate()
+                .map(|(i, parent)| type_def(i, parent))
+                .collect();
+            let registry = TypeRegistry::build(&meta, None);
+            let error = write_cs_stubs(&meta, &registry, &temp.0).unwrap_err();
+            assert!(error.contains("cyclic"));
+        }
+        meta.type_defs = (0..65).map(|i| type_def(i, i as i32 - 1)).collect();
+        let error = write_cs_stubs(&meta, &TypeRegistry::build(&meta, None), &temp.0).unwrap_err();
+        assert!(error.contains("64"));
+        meta.type_defs.pop();
+        assert_eq!(
+            write_cs_stubs(&meta, &TypeRegistry::build(&meta, None), &temp.0).unwrap(),
+            (0, 0)
+        );
+        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn preparing_dummydll_invalidates_only_owned_unchanged_assemblies() {
+        let temp = TempDir::new();
+        let output = temp.0.join("DummyDll");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(output.join("Old.dll"), "generated assembly").unwrap();
+        std::fs::write(output.join("User.dll"), "user assembly").unwrap();
+        GeneratedFiles::load(&output, OutputKind::DummyDll)
+            .unwrap()
+            .record(&output, "Old.dll")
+            .unwrap();
+        write_dummydll_builder(&temp.0).unwrap();
+        assert!(!output.join("Old.dll").exists());
+        assert_eq!(
+            std::fs::read_to_string(output.join("User.dll")).unwrap(),
+            "user assembly"
+        );
+        std::fs::write(output.join("Changed.dll"), "generated assembly").unwrap();
+        GeneratedFiles::load(&output, OutputKind::DummyDll)
+            .unwrap()
+            .record(&output, "Changed.dll")
+            .unwrap();
+        std::fs::write(output.join("Changed.dll"), "user changes").unwrap();
+        assert!(write_dummydll_builder(&temp.0)
+            .unwrap_err()
+            .contains("preserving"));
+        assert_eq!(
+            std::fs::read_to_string(output.join("Changed.dll")).unwrap(),
+            "user changes"
+        );
+    }
+
+    #[test]
+    fn emitted_names_keep_nested_identity_and_hook_constants_compile_safely() {
+        use crate::metadata::{FieldDef, MethodDef};
+        use crate::pe::{PeImage, Section};
+        let temp = TempDir::new();
+        let mut meta = empty_metadata();
+        add_image(&mut meta, "Example.dll");
+        let mut names = Vec::new();
+        for value in [
+            "Example",
+            "Outer",
+            "Inner",
+            "Outer_Inner",
+            "Example_Outer_Inner",
+            "Other",
+            "value",
+            "ToString",
+            "Finalize",
+        ] {
+            names.push((meta.bytes.len() - 256) as u32);
+            meta.bytes.extend_from_slice(value.as_bytes());
+            meta.bytes.push(0);
+        }
+        meta.header.string.size = (meta.bytes.len() - 256) as u32;
+        meta.type_defs = vec![type_def(0, -1), type_def(1, 0), type_def(2, -1)];
+        for (i, td) in meta.type_defs.iter_mut().enumerate() {
+            td.namespace_index = names[0];
+            td.name_index = names[i + 1];
+        }
+        meta.type_defs[1].method_count = 1;
+        meta.type_defs[1].field_count = 1;
+        meta.type_defs[2].method_start = 1;
+        meta.type_defs[2].method_count = 3;
+        meta.image_defs[0].type_count = 3;
+        meta.field_defs.push(FieldDef {
+            name_index: names[6],
+            type_index: -1,
+            token: 0,
+        });
+        let method = MethodDef {
+            name_index: names[4],
+            declaring_type: 1,
+            return_type: -1,
+            return_parameter_token: 0,
+            parameter_start: 0,
+            generic_container_index: -1,
+            token: 0x06000001,
+            flags: 0,
+            iflags: 0,
+            slot: u16::MAX,
+            parameter_count: 0,
+        };
+        meta.method_defs = vec![
+            method,
+            MethodDef {
+                name_index: names[5],
+                declaring_type: 2,
+                token: 0x06000002,
+                ..method
+            },
+            MethodDef {
+                name_index: names[7],
+                declaring_type: 2,
+                token: 0x06000003,
+                ..method
+            },
+            MethodDef {
+                name_index: names[8],
+                declaring_type: 2,
+                token: 0x06000004,
+                ..method
+            },
+        ];
+        let base = 0x100000000;
+        let regs = Registrations {
+            pe: PeImage {
+                image_base: base,
+                sections: vec![Section {
+                    name: ".data".into(),
+                    virtual_address: 0x1000,
+                    virtual_size: 4,
+                    raw_pointer: 0,
+                    raw_size: 4,
+                    characteristics: 0x40000000,
+                }],
+                bytes: 16u32.to_le_bytes().to_vec(),
+            },
+            code_registration_va: 0,
+            metadata_registration_va: 0,
+            generic_method_pointers: vec![],
+            method_pointers: vec![
+                base + 0x80000010,
+                base + 0x80000020,
+                base + 0x80000030,
+                base + 0x80000040,
+            ],
+            types: vec![],
+            types_va: vec![],
+            field_offsets: vec![0, base + 0x1000, 0],
+            type_definition_sizes: vec![],
+            generic_insts: vec![],
+            module_method_counts: vec![4],
+        };
+        let registry = TypeRegistry::build(&meta, Some(&regs));
+        let script = temp.0.join("script.json");
+        write_script_json(&meta, &registry, &regs, &script).unwrap();
+        let json = crate::json::parse(&std::fs::read_to_string(script).unwrap()).unwrap();
+        let fields = json.get("ScriptFields").unwrap().as_arr().unwrap();
+        assert_eq!(
+            fields[0].get("Type").unwrap().as_str(),
+            Some("Example.Outer.Inner")
+        );
+        let methods = json.get("ScriptMethod").unwrap().as_arr().unwrap();
+        assert_eq!(
+            methods[0].get("Name").unwrap().as_str(),
+            Some("Example.Outer.Inner::Example_Outer_Inner")
+        );
+        let dir = temp.0.join("hooks");
+        write_hooks(&meta, &registry, &regs, &[], &dir).unwrap();
+        let cs = std::fs::read_to_string(dir.join("hooks.cs")).unwrap();
+        assert!(cs.contains("public static class Example_Outer_Inner\n"));
+        assert!(cs.contains("public static class Example_Outer_Inner_1\n"));
+        assert!(cs.contains("public const int Example_Outer_Inner_1 = unchecked((int)0x80000010);"));
+        assert!(cs.contains("public const int Other = unchecked((int)0x80000020);"));
+        assert!(cs.contains("public new const int ToString = unchecked((int)0x80000030);"));
+        assert!(cs.contains("public const int Finalize = unchecked((int)0x80000040);"));
     }
 
     #[test]
@@ -1359,7 +1861,20 @@ mod tests {
             write_cs_stubs(&meta, &registry, &dir).unwrap().0,
             names.len()
         );
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "cs")
+                })
+                .count(),
+            names.len()
+        );
         let mut used = std::collections::HashSet::new();
         for name in names {
             let path = dir.join(image_file_name(name, &mut used));
@@ -1455,6 +1970,119 @@ assert "alias" in struct.fields[1][3]
         assert!(program.contains("new HashSet<string>(StringComparer.OrdinalIgnoreCase)"));
         assert!(program.contains("ImageFileName(nm, usedFiles)"));
         assert!(program.contains("asm.Write(outputPath);"));
+        assert!(program.contains("ValidateSchema(doc.RootElement)"));
+        assert!(program.contains("ClearGenerated(outDir, generated)"));
+        assert!(program.contains("File.Move(temp, outputPath, true)"));
         assert!(!program.contains("Sanitize(asmName) + \".dll\""));
+    }
+
+    #[test]
+    fn emitted_dummydll_builder_compiles_and_reconciles_synthetic_outputs() {
+        let host = std::env::var_os("MUVDUMP_TEST_DOTNET").map(std::path::PathBuf::from);
+        let Some(host) = host else {
+            eprintln!("Set MUVDUMP_TEST_DOTNET to run the optional synthetic Cecil builder smoke");
+            return;
+        };
+        let temp = TempDir::new();
+        write_dummydll_builder(&temp.0).unwrap();
+        let result = std::process::Command::new(&host)
+            .args([
+                "build",
+                "build/build.csproj",
+                "--nologo",
+                "--verbosity",
+                "quiet",
+                "-p:NuGetAudit=false",
+                "--ignore-failed-sources",
+            ])
+            .current_dir(&temp.0)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let program = temp.0.join("build/bin/Debug/net8.0/muvdump-dummydll.dll");
+        let run = || {
+            std::process::Command::new(&host)
+                .arg(&program)
+                .arg(&temp.0)
+                .output()
+                .unwrap()
+        };
+        let schema = |images: &[&str]| {
+            format!("{{\"classes\":[{}]}}", images.iter().enumerate().map(|(i, image)| format!(
+            "{{\"name\":\"T{i}\",\"fullName\":\"Example.T{i}\",\"image\":{},\"kind\":\"class\",\"fields\":[],\"methods\":[]}}", crate::json::quote(image)
+        )).collect::<Vec<_>>().join(","))
+        };
+        std::fs::write(
+            temp.0.join("schema.json"),
+            schema(&["First.dll", "Second.dll"]),
+        )
+        .unwrap();
+        let output = temp.0.join("DummyDll");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(output.join("First.dll"), "user assembly").unwrap();
+        let result = run();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(output.join("First_1.dll").exists());
+        assert!(output.join("Second.dll").exists());
+        assert_eq!(
+            std::fs::read_to_string(output.join("First.dll")).unwrap(),
+            "user assembly"
+        );
+        std::fs::write(temp.0.join("schema.json"), schema(&["Second.dll"])).unwrap();
+        let result = run();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!output.join("First_1.dll").exists());
+        assert!(output.join("Second.dll").exists());
+        let mut owned = GeneratedFiles::load(&output, OutputKind::DummyDll).unwrap();
+        std::fs::write(output.join("Second.dll"), "user edit").unwrap();
+        let result = run();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("preserving"));
+        assert!(owned.clear(&output).unwrap_err().contains("preserving"));
+        assert_eq!(
+            std::fs::read_to_string(output.join("Second.dll")).unwrap(),
+            "user edit"
+        );
+        std::fs::remove_file(output.join("Second.dll")).unwrap();
+        std::fs::write(temp.0.join("schema.json"), "{\"classes\":[{\"name\":\"Valid\",\"image\":\"Partial.dll\"},{\"name\":\"Bad\",\"fields\":{}}]}").unwrap();
+        let result = run();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("must be an array"));
+        assert!(!output.join("Partial.dll").exists());
+        std::fs::write(
+            temp.0.join("schema.json"),
+            schema(&["../escape.dll", "a-b.dll", "a_b.dll", "CON.dll"]),
+        )
+        .unwrap();
+        let result = run();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for name in ["escape.dll", "a_b.dll", "a_b_1.dll", "CON_.dll"] {
+            assert!(output.join(name).exists(), "missing {name}");
+        }
+        write_dummydll_builder(&temp.0).unwrap();
+        for name in ["escape.dll", "a_b.dll", "a_b_1.dll", "CON_.dll"] {
+            assert!(!output.join(name).exists(), "stale {name}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(output.join("First.dll")).unwrap(),
+            "user assembly"
+        );
     }
 }

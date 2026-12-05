@@ -32,7 +32,11 @@ pub fn game_info(paths: &Paths) -> GameInfo {
     {
         return info;
     }
-    if let Ok(text) = std::fs::read_to_string(data.join("app.info")) {
+    let mut text = String::new();
+    if std::fs::File::open(data.join("app.info"))
+        .and_then(|file| file.take(4096).read_to_string(&mut text))
+        .is_ok()
+    {
         let mut lines = text
             .lines()
             .map(str::trim)
@@ -96,7 +100,8 @@ fn metadata_files(root: &Path) -> Vec<PathBuf> {
     metas
 }
 
-fn resolve_all(root: &Path) -> Vec<Paths> {
+/// Enumerate existing DLL/metadata pairs; compatibility still needs verification.
+pub fn resolve_all(root: &Path) -> Vec<Paths> {
     if !root.join("GameAssembly.dll").is_file() {
         return Vec::new();
     }
@@ -128,6 +133,20 @@ pub fn resolve_explicit(
     meta_override: Option<&Path>,
     asm_override: Option<&Path>,
 ) -> Result<Paths, String> {
+    resolve_options(root, meta_override, asm_override, true)
+}
+
+/// Metadata-only commands may inspect an extracted file without a game binary.
+pub fn resolve_metadata(root: Option<&Path>, meta: Option<&Path>) -> Result<Paths, String> {
+    resolve_options(root, meta, None, false)
+}
+
+fn resolve_options(
+    root: Option<&Path>,
+    meta_override: Option<&Path>,
+    asm_override: Option<&Path>,
+    needs_binary: bool,
+) -> Result<Paths, String> {
     if let Some(root) = root {
         if !root.is_dir() {
             return Err(format!("game folder does not exist: {}", root.display()));
@@ -138,6 +157,7 @@ pub fn resolve_explicit(
             m.ancestors()
                 .skip(1)
                 .find(|p| p.join("GameAssembly.dll").is_file())
+                .or_else(|| if needs_binary { None } else { m.parent() })
         })
     });
     let root = root
@@ -151,28 +171,29 @@ pub fn resolve_explicit(
     let asm = asm_override
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.join("GameAssembly.dll"));
-    if !asm.is_file() {
+    if needs_binary && !asm.is_file() {
         return Err(format!("binary not found: {}", asm.display()));
     }
-    let meta =
-        if let Some(meta) = meta_override {
-            meta.to_path_buf()
-        } else {
-            let mut found = metadata_files(root);
-            match found.len() {
-                1 => found.pop().unwrap(),
-                0 => return Err(format!(
+    let meta = if let Some(meta) = meta_override {
+        meta.to_path_buf()
+    } else {
+        let mut found = metadata_files(root);
+        match found.len() {
+            1 => found.pop().unwrap(),
+            0 => {
+                return Err(format!(
                     "no global-metadata.dat found in {}; choose the game folder, not its launcher",
                     root.display()
-                )),
-                _ => {
-                    return Err(format!(
-                        "multiple metadata files in {}; use --meta to choose one",
-                        root.display()
-                    ))
-                }
+                ))
             }
-        };
+            _ => {
+                return Err(format!(
+                    "multiple metadata files in {}; use --meta to choose one",
+                    root.display()
+                ))
+            }
+        }
+    };
     if !meta.is_file() {
         return Err(format!("metadata not found: {}", meta.display()));
     }

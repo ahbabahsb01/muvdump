@@ -18,7 +18,7 @@ use muvdump::ui;
 const USAGE: &str = r#"muvdump - IL2CPP auto-dumper and SDK generator
 
 USAGE:
-  muvdump auto    [options]            locate, verify pair, dump + SDK
+  muvdump auto    [options]            detect game files and build the core SDK
   muvdump sdk     [options]            write SDK (offsets.cs, offsets.hpp, schema.json, dump.cs)
   muvdump dump    [options]            write only the dump.cs listing
   muvdump search  <query> [options]    find a type/field/method with offset or RVA
@@ -54,10 +54,31 @@ OPTIONS:
   --compile        dummydll: build browsing DLLs (.NET SDK + NuGet required)
   --no-reg         metadata only (skip binary, no offsets/RVAs)
   --no-color       disable colored output
-  --pause          wait for Enter before exiting (keeps a double-click window open)
+  --pause          wait for Enter before exiting
+  --no-pause       exit without waiting (overrides --pause)
 
-Running with no arguments opens an interactive menu.
+Running with no arguments opens the SDK workspace.
 "#;
+
+const COMMANDS: &[&str] = &[
+    "auto",
+    "sdk",
+    "dump",
+    "search",
+    "info",
+    "strings",
+    "addresses",
+    "cs",
+    "re",
+    "find",
+    "verify",
+    "locate",
+    "hooks",
+    "dummydll",
+    "schema-diff",
+    "watch",
+    "diff",
+];
 
 #[derive(Default)]
 struct Opts {
@@ -80,6 +101,16 @@ struct Opts {
     interactive: bool,
 }
 
+fn option_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .filter(|value| {
+            !value.is_empty() && !value.starts_with("--") && !matches!(*value, "-h" | "-V")
+        })
+        .ok_or_else(|| format!("{flag} needs a value"))
+}
+
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         out: PathBuf::from("out"),
@@ -89,7 +120,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let mut i = 0;
     if let Some(first) = args.first() {
         if !first.starts_with('-') {
-            if Path::new(first).is_dir() {
+            if !COMMANDS.contains(&first.as_str()) && Path::new(first).is_dir() {
                 o.cmd = "auto".into();
                 o.game = Some(PathBuf::from(first));
                 o.out = menu_opts("auto").out;
@@ -105,34 +136,28 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--game" => {
-                i += 1;
-                o.game = Some(PathBuf::from(args.get(i).ok_or("--game needs a value")?));
+                o.game = Some(PathBuf::from(option_value(args, &mut i, "--game")?));
             }
             "--meta" => {
-                i += 1;
-                o.meta = Some(PathBuf::from(args.get(i).ok_or("--meta needs a value")?));
+                o.meta = Some(PathBuf::from(option_value(args, &mut i, "--meta")?));
             }
             "--asm" => {
-                i += 1;
-                o.asm = Some(PathBuf::from(args.get(i).ok_or("--asm needs a value")?));
+                o.asm = Some(PathBuf::from(option_value(args, &mut i, "--asm")?));
             }
             "--out" => {
-                i += 1;
-                o.out = PathBuf::from(args.get(i).ok_or("--out needs a value")?);
+                o.out = PathBuf::from(option_value(args, &mut i, "--out")?);
             }
             "--old" => {
-                i += 1;
-                o.old = Some(PathBuf::from(args.get(i).ok_or("--old needs a value")?));
+                o.old = Some(PathBuf::from(option_value(args, &mut i, "--old")?));
             }
             "--new" => {
-                i += 1;
-                o.new = Some(PathBuf::from(args.get(i).ok_or("--new needs a value")?));
+                o.new = Some(PathBuf::from(option_value(args, &mut i, "--new")?));
             }
             "--interval" => {
-                i += 1;
-                o.interval = args
-                    .get(i)
-                    .ok_or("--interval needs a value")?
+                if o.cmd != "watch" {
+                    return Err("--interval is only available for watch".into());
+                }
+                o.interval = option_value(args, &mut i, "--interval")?
                     .parse()
                     .map_err(|_| "--interval must be a number of seconds")?;
             }
@@ -143,8 +168,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--full" => o.full = true,
             "--json" => o.json = true,
             "--only" => {
-                i += 1;
-                let v = args.get(i).ok_or("--only needs a value")?;
+                let v = option_value(args, &mut i, "--only")?;
                 for part in v.split(',') {
                     let p = part.trim();
                     if !p.is_empty() {
@@ -164,26 +188,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         }
         i += 1;
     }
-    if !matches!(
-        o.cmd.as_str(),
-        "auto"
-            | "sdk"
-            | "dump"
-            | "search"
-            | "info"
-            | "strings"
-            | "addresses"
-            | "cs"
-            | "re"
-            | "find"
-            | "verify"
-            | "locate"
-            | "hooks"
-            | "dummydll"
-            | "schema-diff"
-            | "watch"
-            | "diff"
-    ) {
+    if !COMMANDS.contains(&o.cmd.as_str()) {
         return Err(format!(
             "unknown command '{}'; run --help for available commands",
             o.cmd
@@ -194,6 +199,48 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     }
     if o.interval == 0 {
         return Err("--interval must be at least 1 second".into());
+    }
+    if o.full && !matches!(o.cmd.as_str(), "auto" | "sdk") {
+        return Err("--full is only available for auto and sdk".into());
+    }
+    if o.compile && o.cmd != "dummydll" {
+        return Err("--compile is only available for dummydll".into());
+    }
+    if (o.once || o.latest_only) && o.cmd != "watch" {
+        return Err("--once and --latest-only are only available for watch".into());
+    }
+    if (o.old.is_some() || o.new.is_some()) && o.cmd != "diff" {
+        return Err("--old and --new are only available for diff".into());
+    }
+    if o.no_reg
+        && matches!(
+            o.cmd.as_str(),
+            "verify" | "addresses" | "re" | "find" | "hooks" | "watch" | "diff" | "locate"
+        )
+    {
+        return Err(format!(
+            "{} requires the game binary; remove --no-reg",
+            o.cmd
+        ));
+    }
+    match o.cmd.as_str() {
+        "search" if o.query.join(" ").trim().is_empty() => {
+            return Err("search needs a type, field or method name".into());
+        }
+        "find" if o.query.len() != 1 || parse_addr(&o.query[0]).is_none() => {
+            return Err("find needs one hex or decimal address, for example 0x1234".into());
+        }
+        "schema-diff" if o.query.len() != 2 => {
+            return Err("schema-diff needs exactly <old.json> <new.json>".into());
+        }
+        "diff" if o.old.is_none() || o.new.is_none() => {
+            return Err("diff needs --old <DIR> and --new <DIR>".into());
+        }
+        "search" | "find" | "schema-diff" => {}
+        _ if !o.query.is_empty() => {
+            return Err(format!("unexpected argument for {}: {}", o.cmd, o.query[0]));
+        }
+        _ => {}
     }
     Ok(o)
 }
@@ -207,7 +254,7 @@ fn main() -> ExitCode {
         let code = match run_menu() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("\n{} {}", ui::red("error:"), e);
+                eprintln!("\n{} {}", ui::red("error:"), ui::text(&e));
                 ExitCode::FAILURE
             }
         };
@@ -222,31 +269,35 @@ fn main() -> ExitCode {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            eprintln!("{} {}", ui::red("error:"), e);
-            print!("\n{USAGE}");
+            eprintln!("{} {}", ui::red("error:"), ui::text(&e));
+            eprintln!("Run muvdump --help for commands and options.");
             return ExitCode::FAILURE;
         }
     };
 
     ui::set_quiet(opts.json);
 
-    let result = match opts.cmd.as_str() {
+    let result = run_command(opts);
+    let code = match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("\n{} {}", ui::red("error:"), ui::text(&e));
+            ExitCode::FAILURE
+        }
+    };
+    maybe_pause(&args);
+    code
+}
+
+fn run_command(opts: Opts) -> Result<(), String> {
+    match opts.cmd.as_str() {
         "watch" => run_watch(opts),
         "diff" => run_diff(opts),
         "verify" => run_verify(opts),
         "schema-diff" => run_schema_diff(opts),
         "locate" => run_locate(opts),
         _ => run_once(opts),
-    };
-    let code = match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("\n{} {}", ui::red("error:"), e);
-            ExitCode::FAILURE
-        }
-    };
-    maybe_pause(&args);
-    code
+    }
 }
 
 fn read_line() -> Option<String> {
@@ -287,85 +338,276 @@ fn menu_opts(cmd: &str) -> Opts {
     }
 }
 
+struct Workspace {
+    paths: Option<locate::Paths>,
+    out: PathBuf,
+    notice: Option<(bool, String)>,
+}
+
+impl Workspace {
+    fn options(&self, command: &str) -> Opts {
+        let mut opts = menu_opts(command);
+        opts.out = self.out.clone();
+        if let Some(paths) = &self.paths {
+            opts.game = Some(paths.root.clone());
+            opts.meta = Some(paths.meta.clone());
+            opts.asm = Some(paths.asm.clone());
+        }
+        opts
+    }
+
+    fn show(&self) {
+        ui::banner(format!("MUVDUMP  /  {}", buildinfo::TOOL_VERSION));
+        ui::info("Build an IL2CPP SDK from your installed game files.");
+        if let Some(paths) = &self.paths {
+            let identity = locate::game_info(paths);
+            ui::kv(
+                "Selected game",
+                identity.product.as_deref().unwrap_or("Name unavailable"),
+            );
+            ui::kv("Game folder", ui::path(&paths.root));
+            if let Some(version) = identity.unity_version {
+                ui::kv("Unity", version);
+            }
+        } else {
+            ui::kv(
+                "Selected game",
+                "Not selected - Build SDK will scan for games",
+            );
+        }
+        ui::kv("Save results to", ui::path(&self.out.join("sdk")));
+        if let Some((success, message)) = &self.notice {
+            println!();
+            if *success {
+                ui::ok(message);
+            } else {
+                ui::fail(message);
+                ui::info(recovery_hint(message));
+            }
+        }
+        ui::section("WORKSPACE");
+        ui::choice("1", "Build SDK", "Offsets, schema and dump.cs");
+        ui::choice("2", "Choose game folder", "Scan or paste a folder path");
+        ui::choice("3", "Tools & full export", "Verify, search, watch and more");
+        ui::choice("4", "Open results", "Open the current output folder");
+        ui::choice("0", "Exit", "");
+        ui::prompt("Choose an action [Enter = Build SDK]");
+    }
+
+    fn run(
+        &mut self,
+        command: &str,
+        query: Vec<String>,
+        full: bool,
+    ) -> Result<Option<String>, String> {
+        if self.paths.is_none() {
+            ui::step("Looking for game files...");
+            let mut candidates = locate::candidates();
+            self.paths = if candidates.len() == 1 {
+                candidates.pop()
+            } else {
+                pick_paths(&candidates)?
+            };
+        }
+        if self.paths.is_none() {
+            return Ok(None);
+        }
+        let mut opts = self.options(command);
+        opts.query = query;
+        opts.full = full;
+        if matches!(command, "auto" | "sdk") && opts.out.join("sdk").exists() {
+            ui::info("Existing generated SDK files in this output folder will be replaced.");
+        }
+        run_command(opts)?;
+        Ok(Some(
+            match command {
+                "auto" | "sdk" if full => "Full export is ready. Open results to view the files.",
+                "auto" | "sdk" => "SDK is ready. Open results to view the files.",
+                "verify" => "Game files are structurally compatible.",
+                "watch" => "Watch stopped. You can build again or choose another game.",
+                _ => "Finished. Results are shown above.",
+            }
+            .into(),
+        ))
+    }
+
+    fn feedback(&mut self, result: Result<Option<String>, String>) {
+        match result {
+            Ok(Some(message)) => self.notice = Some((true, message)),
+            Ok(None) => {}
+            Err(error) => self.notice = Some((false, error)),
+        }
+    }
+}
+
+fn recovery_hint(error: &str) -> &'static str {
+    let error = error.to_lowercase();
+    if error.contains("choose a listed tool") {
+        "Enter a listed number, or 0 to return to the workspace."
+    } else if error.contains("unknown choice") {
+        "Enter a listed number. Enter builds the SDK; 0 exits."
+    } else if error.contains("no output") {
+        "Build an SDK first, then open the results."
+    } else if error.contains("invalid address") {
+        "Use an address such as 0x1234 or 4660. Enter cancels the address prompt."
+    } else if error.contains("changed while reading") {
+        "Wait for the game update to finish, then retry."
+    } else if error.contains("supports v31") || error.contains("supports metadata v31") {
+        "This build supports metadata v31 on Windows x64."
+    } else if error.contains("denied") || error.contains("permission") {
+        "Choose a writable output folder in Tools and close programs locking its files."
+    } else if error.contains("registration") || error.contains("verification failed") {
+        "Use GameAssembly.dll and metadata from the same installation. Try Tools > Verify game files."
+    } else if error.contains("output") || error.contains("manifest") {
+        "Choose a fresh output folder in Tools. Preserve any generated files you have edited."
+    } else {
+        "Check the selected folder. Choose game folder to select another installation."
+    }
+}
+
 fn run_menu() -> Result<(), String> {
-    ui::banner(format!(
-        "muvdump {} - automatic IL2CPP SDK",
-        buildinfo::TOOL_VERSION
-    ));
-    ui::info(
-        "Game files and metadata version are detected automatically; no version selection needed.",
-    );
-    ui::kv("output folder", menu_opts("auto").out.display().to_string());
+    let mut workspace = Workspace {
+        paths: config::last_paths(),
+        out: menu_opts("auto").out,
+        notice: None,
+    };
     loop {
-        println!();
-        println!("  {}", ui::bold("menu"));
-        println!("   1) Dump + build SDK (auto)");
-        println!("   2) Watch for game updates");
-        println!("   3) Search a type / field / method");
-        println!("   4) Find a method by address");
-        println!("   5) Locate / set game folder");
-        println!("   6) Info (metadata summary)");
-        println!("   7) Check game files (verify)");
-        println!("   8) Build full SDK + extra exports");
-        println!("   9) Open output folder");
-        println!("   0) Exit");
-        print!("  {} ", ui::cyan(">"));
+        workspace.show();
         let Some(choice) = read_line() else { break };
-        let result = match choice.as_str() {
-            "1" => run_once(menu_opts("auto")),
+        let result = match choice.to_ascii_lowercase().as_str() {
+            "1" | "" => workspace.run("auto", Vec::new(), false),
             "2" => {
-                ui::info("Watching continuously. Ctrl+C stops the watcher and closes the tool.");
-                run_watch(menu_opts("watch"))
+                ui::section("CHOOSE GAME FOLDER");
+                ui::step("Scanning common folders and Steam libraries...");
+                match pick_paths(&locate::candidates())? {
+                    Some(paths) => {
+                        workspace.paths = Some(paths);
+                        Ok(Some(
+                            "Game selected. Build SDK will check file compatibility.".into(),
+                        ))
+                    }
+                    None => Ok(None),
+                }
             }
             "3" => {
-                print!("  query: ");
-                if let Some(q) = read_line() {
-                    let mut o = menu_opts("search");
-                    o.query = vec![q];
-                    run_once(o)
-                } else {
-                    break;
-                }
+                run_tools(&mut workspace)?;
+                continue;
             }
             "4" => {
-                print!("  address (hex/dec): ");
-                if let Some(q) = read_line() {
-                    let mut o = menu_opts("find");
-                    o.query = vec![q];
-                    run_once(o)
-                } else {
-                    break;
-                }
+                open_output(&workspace.out.join("sdk")).map(|_| Some("SDK folder opened.".into()))
             }
-            "5" => run_locate(menu_opts("locate")),
-            "6" => run_once(menu_opts("info")),
-            "7" => run_verify(menu_opts("verify")),
-            "8" => {
-                let mut opts = menu_opts("auto");
-                opts.full = true;
-                run_once(opts)
-            }
-            "9" => open_output(&menu_opts("auto").out),
-            "0" | "" | "q" | "exit" => break,
-            other => Err(format!("unknown choice '{other}'; enter a menu number")),
+            "0" | "q" | "exit" => break,
+            other => Err(format!("unknown choice '{other}'; choose 1, 2, 3, 4 or 0")),
         };
-        if let Err(error) = result {
-            ui::fail(error);
-            ui::info("Use option 5 to choose a game folder, or retry after checking the files. No game files are modified.");
-        }
+        workspace.feedback(result);
     }
     Ok(())
 }
 
+fn run_tools(workspace: &mut Workspace) -> Result<(), String> {
+    loop {
+        ui::banner("MUVDUMP  /  TOOLS");
+        ui::kv("SDK folder", ui::path(&workspace.out.join("sdk")));
+        println!();
+        ui::choice(
+            "1",
+            "Full export",
+            "SDK + strings, stubs, hooks and RE helpers",
+        );
+        ui::choice(
+            "2",
+            "Verify game files",
+            "Check DLL + metadata compatibility",
+        );
+        ui::choice("3", "Search names", "Find a type, field or method");
+        ui::choice("4", "Find by address", "Look up a method RVA or VA");
+        ui::choice("5", "Game details", "Detected versions and metadata counts");
+        ui::choice(
+            "6",
+            "Watch for updates",
+            "Keep SDK snapshots; Enter stops the watcher",
+        );
+        ui::choice(
+            "7",
+            "Change output folder",
+            "Choose where new results are saved",
+        );
+        ui::choice("0", "Back to workspace", "");
+        ui::prompt("Choose a tool [Enter = Back]");
+        let Some(choice) = read_line() else {
+            return Ok(());
+        };
+        let result = match choice.to_ascii_lowercase().as_str() {
+            "1" => workspace.run("auto", Vec::new(), true),
+            "2" => workspace.run("verify", Vec::new(), false),
+            "3" | "4" => {
+                let address = choice == "4";
+                ui::info(if address {
+                    "Use hex (0x1234) or decimal. Enter cancels."
+                } else {
+                    "Enter a type, field or method name, for example Player or CurrentHp. Enter cancels."
+                });
+                ui::prompt(if address { "Address" } else { "Search" });
+                let Some(query) = read_line().filter(|q| !q.is_empty()) else {
+                    continue;
+                };
+                if address && parse_addr(&query).is_none() {
+                    Err("Invalid address. Use hex (0x1234) or a decimal number.".into())
+                } else {
+                    workspace.run(if address { "find" } else { "search" }, vec![query], false)
+                }
+            }
+            "5" => workspace.run("info", Vec::new(), false),
+            "6" => workspace.run("watch", Vec::new(), false),
+            "7" => {
+                ui::info(
+                    "SDK files go in sdk/ inside this folder. Enter keeps the current location.",
+                );
+                ui::prompt("Output folder");
+                let Some(input) = read_line().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let path = PathBuf::from(input.trim_matches('"'));
+                if path.is_file() {
+                    Err("Output location is a file. Choose a folder instead.".into())
+                } else {
+                    workspace.out = if path.is_absolute() {
+                        path
+                    } else {
+                        std::env::current_dir()
+                            .map_err(|e| format!("resolve output folder: {e}"))?
+                            .join(path)
+                    };
+                    Ok(Some("Output location changed for this session.".into()))
+                }
+            }
+            "0" | "" | "q" | "back" => return Ok(()),
+            other => Err(format!("unknown choice '{other}'; choose a listed tool")),
+        };
+        workspace.feedback(result);
+        if let Some((success, message)) = &workspace.notice {
+            if *success {
+                ui::ok(message);
+            } else {
+                ui::fail(message);
+                ui::info(recovery_hint(message));
+            }
+        }
+    }
+}
+
 fn resolve_paths(opts: &Opts) -> Result<locate::Paths, String> {
     if opts.game.is_some() || opts.meta.is_some() || opts.asm.is_some() {
+        if opts.no_reg && opts.asm.is_none() {
+            return locate::resolve_metadata(opts.game.as_deref(), opts.meta.as_deref());
+        }
         return locate::resolve_explicit(
             opts.game.as_deref(),
             opts.meta.as_deref(),
             opts.asm.as_deref(),
         );
     }
-    if let Some(paths) = config::last_game().as_deref().and_then(locate::resolve) {
+    if let Some(paths) = config::last_paths() {
         return Ok(paths);
     }
     let mut candidates = locate::candidates();
@@ -384,13 +626,8 @@ fn resolve_paths(opts: &Opts) -> Result<locate::Paths, String> {
 }
 
 fn remember_paths(paths: &locate::Paths) {
-    if locate::resolve(&paths.root)
-        .map(|p| p.meta == paths.meta && p.asm == paths.asm)
-        .unwrap_or(false)
-    {
-        if let Err(error) = config::save_last_game(&paths.root) {
-            ui::warn(format!("could not remember game folder: {error}"));
-        }
+    if let Err(error) = config::save_paths(paths) {
+        ui::warn(format!("could not remember game files: {error}"));
     }
 }
 
@@ -411,37 +648,61 @@ fn show_identity(paths: &locate::Paths) {
 }
 
 fn pick_paths(candidates: &[locate::Paths]) -> Result<Option<locate::Paths>, String> {
-    if candidates.is_empty() {
-        ui::warn("no game found in the scanned folders; paste the game folder below");
-    } else {
-        ui::info("File pairs found (compatibility is checked after selection):");
-        for (i, paths) in candidates.iter().enumerate() {
-            let info = locate::game_info(paths);
-            println!(
-                "   {}) {}",
-                i + 1,
-                info.product.as_deref().unwrap_or("IL2CPP file pair")
-            );
-            println!("      {}", paths.root.display());
-            println!("      metadata: {}", paths.meta.display());
+    let mut candidates = candidates.to_vec();
+    'choose: loop {
+        if candidates.is_empty() {
+            ui::info("No game found in common folders. Paste your game folder below.");
+        } else {
+            ui::info("Choose a game. File compatibility is checked when you build or verify.");
+            for (i, paths) in candidates.iter().enumerate() {
+                let info = locate::game_info(paths);
+                ui::choice(
+                    &(i + 1).to_string(),
+                    info.product.as_deref().unwrap_or("IL2CPP file pair"),
+                    info.unity_version.as_deref().unwrap_or(""),
+                );
+                ui::info(ui::path(&paths.root));
+                if candidates.iter().filter(|p| p.root == paths.root).count() > 1 {
+                    ui::kv("Metadata", ui::path(&paths.meta));
+                }
+            }
+        }
+        loop {
+            ui::prompt("Number or game folder [Enter = Cancel]");
+            let Some(input) = read_line() else {
+                return Ok(None);
+            };
+            let input = input.trim_matches('"');
+            if input.is_empty() || input == "0" || input.eq_ignore_ascii_case("q") {
+                return Ok(None);
+            }
+            if let Ok(number) = input.parse::<usize>() {
+                if let Some(paths) = number.checked_sub(1).and_then(|i| candidates.get(i)) {
+                    return Ok(Some(paths.clone()));
+                }
+                ui::warn(
+                    "That number is not listed. Choose a number above or paste a folder path.",
+                );
+                continue;
+            }
+            let found = locate::resolve_all(Path::new(input));
+            if found.len() > 1 {
+                candidates = found;
+                ui::info("This folder contains multiple metadata files. Choose the pair below.");
+                continue 'choose;
+            }
+            if let Some(paths) = found.into_iter().next() {
+                return Ok(Some(paths));
+            }
+            match locate::resolve_explicit(Some(Path::new(input)), None, None) {
+                Ok(paths) => return Ok(Some(paths)),
+                Err(error) => {
+                    ui::fail(error);
+                    ui::info("Choose the game folder containing GameAssembly.dll, not the launcher. Enter cancels.");
+                }
+            }
         }
     }
-    print!("\n  number or game folder (Enter to cancel): ");
-    let Some(input) = read_line() else {
-        return Ok(None);
-    };
-    let input = input.trim_matches('"');
-    if input.is_empty() {
-        return Ok(None);
-    }
-    if let Ok(number) = input.parse::<usize>() {
-        return candidates
-            .get(number.wrapping_sub(1))
-            .cloned()
-            .map(Some)
-            .ok_or_else(|| "choose one of the listed numbers".into());
-    }
-    locate::resolve_explicit(Some(Path::new(input)), None, None).map(Some)
 }
 
 fn open_output(path: &Path) -> Result<(), String> {
@@ -480,17 +741,35 @@ fn run_once(opts: Opts) -> Result<(), String> {
         return Ok(());
     }
     let timer = ui::Timer::start();
-    ui::banner("muvdump - IL2CPP auto-dumper / SDK generator");
+    ui::banner(match opts.cmd.as_str() {
+        "auto" | "sdk" if opts.full => "MUVDUMP  /  FULL EXPORT",
+        "auto" | "sdk" => "MUVDUMP  /  BUILD SDK",
+        "search" => "MUVDUMP  /  SEARCH",
+        "find" => "MUVDUMP  /  ADDRESS LOOKUP",
+        "info" => "MUVDUMP  /  GAME DETAILS",
+        _ => "MUVDUMP  /  EXPORT",
+    });
     ui::flush();
 
-    ui::step("locating game files");
+    let stages = if opts.cmd == "info" {
+        2
+    } else if opts.cmd == "search" {
+        3
+    } else {
+        4
+    };
+    ui::stage(1, stages, "Locate game files");
     let paths = resolve_paths(&opts)?;
     let before = quick_fingerprint(&paths);
-    ui::kv("metadata", &paths.meta.display().to_string());
-    ui::kv("binary", &paths.asm.display().to_string());
+    if opts.interactive {
+        ui::kv("Game folder", ui::path(&paths.root));
+    } else {
+        ui::kv("metadata", &paths.meta.display().to_string());
+        ui::kv("binary", &paths.asm.display().to_string());
+    }
     show_identity(&paths);
 
-    ui::step("parsing metadata");
+    ui::stage(2, stages, "Read metadata");
     let meta = Metadata::load(&paths.meta)?;
     ui::ok(format!(
         "metadata v{}, {} images, {} types, {} methods",
@@ -507,6 +786,7 @@ fn run_once(opts: Opts) -> Result<(), String> {
             return Ok(());
         }
         "search" => {
+            ui::stage(3, stages, "Search names");
             let regs = if opts.no_reg {
                 None
             } else {
@@ -521,11 +801,21 @@ fn run_once(opts: Opts) -> Result<(), String> {
     }
 
     let mut regs_holder: Option<Registrations> = None;
+    ui::stage(
+        3,
+        stages,
+        if opts.no_reg {
+            "Prepare metadata-only output"
+        } else {
+            "Check file compatibility"
+        },
+    );
     if !opts.no_reg {
-        ui::step("verifying DLL + metadata pair");
         let pe = PeImage::load(&paths.asm)?;
-        ui::kv("image base", &format!("{:#x}", pe.image_base));
-        if let Some(mc) = probe_metadata_counts(&pe) {
+        if !opts.interactive {
+            ui::kv("image base", &format!("{:#x}", pe.image_base));
+        }
+        if let Some(mc) = probe_metadata_counts(&pe).filter(|_| !opts.interactive) {
             let same = mc.type_definitions == meta.type_defs.len() as u64;
             ui::kv(
                 "type defs (dll/meta)",
@@ -534,25 +824,26 @@ fn run_once(opts: Opts) -> Result<(), String> {
             if same {
                 ui::info("type counts agree; checking registration structure next (counts alone are not proof of the same build)");
             } else {
-                ui::warn("DLL and metadata do NOT match - wrong game build pair");
+                ui::warn("Type-count probe disagrees; checking the registration structure before exporting.");
             }
         }
 
-        ui::step("discovering registrations");
         let regs = Registrations::discover(&pe, &meta)
             .map_err(|e| format!("registration discovery failed: {e}"))?;
-        ui::ok("registration structure is compatible with this metadata; exact build identity is not proven");
+        ui::ok("File structures are compatible. Exact build identity is not proven.");
         remember_paths(&paths);
         ui::kv("modules", regs.module_method_counts.len().to_string());
-        ui::kv(
-            "code registration",
-            &format!("{:#x}", regs.code_registration_va),
-        );
-        ui::kv(
-            "metadata registration",
-            &format!("{:#x}", regs.metadata_registration_va),
-        );
-        ui::kv("method pointers", &regs.method_pointers.len().to_string());
+        if !opts.interactive {
+            ui::kv(
+                "code registration",
+                &format!("{:#x}", regs.code_registration_va),
+            );
+            ui::kv(
+                "metadata registration",
+                &format!("{:#x}", regs.metadata_registration_va),
+            );
+            ui::kv("method pointers", &regs.method_pointers.len().to_string());
+        }
         regs_holder = Some(regs);
     } else {
         ui::warn("running without binary (--no-reg): no offsets or RVAs");
@@ -565,6 +856,15 @@ fn run_once(opts: Opts) -> Result<(), String> {
         );
     }
 
+    ui::stage(
+        4,
+        stages,
+        if opts.cmd == "find" {
+            "Find method address"
+        } else {
+            "Write output files"
+        },
+    );
     match opts.cmd.as_str() {
         "dump" => {
             ui::step("writing dump.cs");
@@ -590,19 +890,30 @@ fn run_once(opts: Opts) -> Result<(), String> {
                 ui::kv("build time", buildinfo::timestamp_utc(b.pe_timestamp));
             }
             ui::step("writing SDK");
-            let stats = sdk::write_sdk(&meta, &registry, &sdk_dir, build.as_ref())?;
+            let mut stats = sdk::write_sdk(
+                &meta,
+                &registry,
+                &sdk_dir,
+                if opts.full { None } else { build.as_ref() },
+            )?;
             ui::ok(format!(
                 "{} field offsets across {} types, {} methods",
                 stats.field_offsets, stats.con_types, stats.methods
             ));
             if opts.full {
+                ui::step("Writing strings, C# stubs, addresses, hooks and RE helpers...");
                 extra_exports(&meta, &registry, regs_holder.as_ref(), &sdk_dir, &opts.only)?;
+                if let Some(build) = &build {
+                    let bytes = sdk::write_build_info(&sdk_dir, build)?;
+                    stats.files.push(("build.json".into(), bytes));
+                }
             }
-            println!();
-            println!("  {}", ui::bold(&format!("output: {}", sdk_dir.display())));
+            ui::section("SDK READY");
+            ui::kv("Saved to", ui::path(&sdk_dir));
             for (name, bytes) in &stats.files {
-                ui::kv(name, &format!("{bytes} bytes"));
+                ui::kv(name, ui::bytes(*bytes));
             }
+            ui::info("offsets.cs / offsets.hpp: constants; schema.json: structured data; dump.cs: readable listing.");
         }
         "strings" => {
             std::fs::create_dir_all(&opts.out).map_err(|e| format!("create out dir: {e}"))?;
@@ -660,8 +971,8 @@ fn run_once(opts: Opts) -> Result<(), String> {
             ui::warn("DummyDll output is a lossy browsing skeleton, not a plugin reference or Il2CppInterop input");
             ui::step("writing DummyDll builder");
             std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-            sdk::write_schema_json_only(&meta, &registry, &dir.join("schema.json"))?;
             muvdump::export::write_dummydll_builder(&dir)?;
+            sdk::write_schema_json_only(&meta, &registry, &dir.join("schema.json"))?;
             ui::ok(format!("builder + schema.json -> {}", dir.display()));
             if opts.compile {
                 ui::step("building DummyDll (dotnet + Mono.Cecil)");
@@ -697,7 +1008,7 @@ fn run_once(opts: Opts) -> Result<(), String> {
             } else {
                 println!("  {} hit(s) at {addr:#x}:", hits.len());
                 for h in hits.iter().take(50) {
-                    println!("    {h}");
+                    println!("    {}", ui::text(h));
                 }
             }
         }
@@ -827,7 +1138,8 @@ fn watch_pass(paths: &locate::Paths, out: &Path, latest_only: bool) -> Result<Bu
 }
 
 fn run_watch(opts: Opts) -> Result<(), String> {
-    ui::banner("muvdump - watch mode");
+    ui::banner("MUVDUMP  /  WATCH FOR UPDATES");
+    ui::step("Locating game files...");
     let paths = resolve_paths(&opts)?;
     ui::kv("metadata", &paths.meta.display().to_string());
     ui::kv("binary", &paths.asm.display().to_string());
@@ -839,9 +1151,30 @@ fn run_watch(opts: Opts) -> Result<(), String> {
         ui::kv("mode", "latest-only (overwrite out/sdk)");
     }
 
+    let stop = if opts.interactive && !opts.once {
+        ui::info("Press Enter to stop and return to Tools. A running export finishes first.");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("watch-input".into())
+            .spawn(move || {
+                let _ = read_line();
+                let _ = sender.send(());
+            })
+            .map_err(|e| format!("watch keyboard input: {e}"))?;
+        Some(receiver)
+    } else {
+        if !opts.once {
+            ui::info("Ctrl+C stops the watcher. Each completed update is saved below.");
+        }
+        None
+    };
+
     let mut last: Option<(u64, Option<SystemTime>, u64, Option<SystemTime>)> = None;
     let mut first = true;
     loop {
+        if stop.as_ref().map(|s| s.try_recv().is_ok()).unwrap_or(false) {
+            break;
+        }
         let fp = quick_fingerprint(&paths);
         if first || Some(fp) != last {
             let stamp = buildinfo::timestamp_utc(
@@ -856,25 +1189,35 @@ fn run_watch(opts: Opts) -> Result<(), String> {
                     ui::ok(buildinfo::summary_line(&b));
                     last = Some(fp);
                     first = false;
+                    ui::kv("Saved to", opts.out.join("sdk").display().to_string());
+                    ui::info("Waiting for the next file change...");
                 }
                 Err(e) if opts.once => return Err(e),
                 Err(e) => ui::fail(format!(
                     "regenerate failed: {e}; retrying on the next check"
                 )),
             }
-        } else {
-            ui::info("waiting for change");
         }
         if opts.once {
             break;
         }
-        std::thread::sleep(Duration::from_secs(opts.interval.max(1)));
+        let delay = Duration::from_secs(opts.interval.max(1));
+        if let Some(stop) = &stop {
+            if !matches!(
+                stop.recv_timeout(delay),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+        } else {
+            std::thread::sleep(delay);
+        }
     }
     Ok(())
 }
 
 fn run_diff(opts: Opts) -> Result<(), String> {
-    ui::banner("muvdump - build diff");
+    ui::banner("MUVDUMP  /  COMPARE BUILDS");
     let old_dir = opts.old.as_deref().ok_or("diff needs --old <DIR>")?;
     let new_dir = opts.new.as_deref().ok_or("diff needs --new <DIR>")?;
     let a = locate::resolve(old_dir)
@@ -922,7 +1265,10 @@ fn run_diff(opts: Opts) -> Result<(), String> {
             report.method_rva_changes
         );
     } else {
-        print!("\n{text}");
+        println!();
+        for line in text.lines() {
+            println!("{}", ui::text(line));
+        }
     }
 
     std::fs::create_dir_all(&opts.out).map_err(|e| format!("create out dir: {e}"))?;
@@ -936,9 +1282,15 @@ fn run_diff(opts: Opts) -> Result<(), String> {
 }
 
 fn run_verify(opts: Opts) -> Result<(), String> {
+    ui::banner("MUVDUMP  /  VERIFY GAME FILES");
+    ui::stage(1, 3, "Locate game files");
     let paths = resolve_paths(&opts)?;
+    let before = quick_fingerprint(&paths);
+    ui::kv("Game folder", paths.root.display().to_string());
+    ui::stage(2, 3, "Read DLL and metadata");
     let meta = Metadata::load(&paths.meta)?;
     let pe = PeImage::load(&paths.asm)?;
+    ui::stage(3, 3, "Check registration structures");
     let counts = probe_metadata_counts(&pe);
     let meta_types = meta.type_defs.len() as u64;
     let discovery = Registrations::discover(&pe, &meta);
@@ -952,6 +1304,11 @@ fn run_verify(opts: Opts) -> Result<(), String> {
         .ok()
         .map(|r| r.module_method_counts.len());
     let match_ = discovery.is_ok();
+    if quick_fingerprint(&paths) != before {
+        return Err(
+            "game files changed while reading; wait for the update to finish and retry".into(),
+        );
+    }
     if match_ {
         remember_paths(&paths);
     }
@@ -970,7 +1327,7 @@ fn run_verify(opts: Opts) -> Result<(), String> {
             buildinfo::timestamp_utc(pe_ts)
         );
     } else {
-        ui::banner("muvdump - verify pair");
+        ui::section("COMPATIBILITY RESULT");
         ui::kv("metadata", &paths.meta.display().to_string());
         ui::kv("binary", &paths.asm.display().to_string());
         show_identity(&paths);
@@ -1024,12 +1381,14 @@ fn run_schema_diff(opts: Opts) -> Result<(), String> {
     let oj = muvdump::json::parse(&old_json)?;
     let nj = muvdump::json::parse(&new_json)?;
     let text = diff::schema_diff(&oj, &nj, &opts.only)?;
-    print!("{text}");
+    for line in text.lines() {
+        println!("{}", ui::text(line));
+    }
     Ok(())
 }
 
 fn run_locate(opts: Opts) -> Result<(), String> {
-    ui::banner("muvdump - locate game");
+    ui::banner("MUVDUMP  /  CHOOSE GAME FOLDER");
     ui::step("scanning for game installs");
     let paths = if opts.game.is_some() || opts.meta.is_some() || opts.asm.is_some() {
         Some(resolve_paths(&opts)?)
