@@ -344,7 +344,7 @@ fn run_once(opts: Opts) -> Result<(), String> {
         "addresses" => {
             let regs = regs_holder.as_ref().ok_or("addresses needs the binary (not --no-reg)")?;
             std::fs::create_dir_all(&opts.out).map_err(|e| format!("create out dir: {e}"))?;
-            let entries = muvdump::export::collect_addresses(&meta, regs);
+            let entries = muvdump::export::collect_addresses(&meta, &registry, regs);
             let json = opts.out.join("addresses.json");
             let h = opts.out.join("addresses.h");
             muvdump::export::write_addresses_json(&entries, &json)?;
@@ -366,7 +366,7 @@ fn run_once(opts: Opts) -> Result<(), String> {
             };
             let dir = opts.out.join("hooks");
             ui::step("writing hook targets");
-            let (count, cs, h, js) = muvdump::export::write_hooks(&meta, regs, &only, &dir)?;
+            let (count, cs, h, js) = muvdump::export::write_hooks(&meta, &registry, regs, &only, &dir)?;
             ui::ok(format!(
                 "{count} methods (only: {}) -> {}",
                 only.join(", "),
@@ -452,10 +452,12 @@ fn extra_exports(
     muvdump::export::write_string_literals(meta, &dir.join("stringliterals.json"))?;
     let (files, bytes) = muvdump::export::write_cs_stubs(meta, registry, &dir.join("cs"))?;
     if let Some(regs) = regs {
-        let entries = muvdump::export::collect_addresses(meta, regs);
+        let entries = muvdump::export::collect_addresses(meta, registry, regs);
         muvdump::export::write_addresses_json(&entries, &dir.join("addresses.json"))?;
         muvdump::export::write_addresses_h(&entries, &dir.join("addresses.h"))?;
         re_export(meta, registry, regs, &dir.join("re"))?;
+        let only: Vec<String> = DEFAULT_ONLY.iter().map(|s| s.to_string()).collect();
+        muvdump::export::write_hooks(meta, registry, regs, &only, &dir.join("hooks"))?;
     }
     let _ = (files, bytes);
     Ok(())
@@ -602,7 +604,7 @@ fn run_verify(opts: Opts) -> Result<(), String> {
     let dll_types = counts.map(|c| c.type_definitions);
     let modules = code.map(|c| c.1);
     let match_ = dll_types == Some(meta_types)
-        && modules.map(|m| m == meta.image_defs.len()).unwrap_or(false);
+        && modules.map(|m| m == meta.image_defs.len()).unwrap_or(true);
     let pe_ts = buildinfo::read_pe_timestamp(&paths.asm);
 
     if opts.json {

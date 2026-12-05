@@ -62,13 +62,17 @@ pub struct AddressEntry {
     pub slot: u16,
 }
 
-pub fn collect_addresses(meta: &Metadata, reg: &Registrations) -> Vec<AddressEntry> {
+pub fn collect_addresses(
+    meta: &Metadata,
+    registry: &TypeRegistry,
+    reg: &Registrations,
+) -> Vec<AddressEntry> {
     let mut out = Vec::new();
     for (ti, td) in meta.type_defs.iter().enumerate() {
         let Some(image) = meta.image_of_type(ti) else {
             continue;
         };
-        let ty = meta.type_name(ti);
+        let ty = registry.qualified_name(ti);
         for m in td.method_start..td.method_start + td.method_count as i32 {
             let Some(md) = meta.method_defs.get(m as usize) else {
                 continue;
@@ -653,7 +657,7 @@ pub fn write_il2cpp_h(meta: &Metadata, registry: &TypeRegistry, path: &Path) -> 
         if td.field_count == 0 || td.is_enum() {
             continue;
         }
-        let name = sanitize_ident(&meta.type_name(ti));
+        let name = sanitize_ident(&registry.qualified_name(ti));
         let _ = writeln!(out, "struct {name}");
         out.push_str("{\n");
         for k in 0..td.field_count as usize {
@@ -714,6 +718,7 @@ struct HookEntry {
 
 pub fn write_hooks(
     meta: &Metadata,
+    registry: &TypeRegistry,
     reg: &Registrations,
     only: &[String],
     dir: &Path,
@@ -721,7 +726,7 @@ pub fn write_hooks(
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let mut entries: Vec<HookEntry> = Vec::new();
     for (ti, td) in meta.type_defs.iter().enumerate() {
-        let name = meta.type_name(ti);
+        let name = registry.qualified_name(ti);
         if !matches_only(&name, only) {
             continue;
         }

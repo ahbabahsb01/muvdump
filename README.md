@@ -131,7 +131,7 @@ as-is).
 | `build.json` | build fingerprint: buildId, PE timestamp, metadata/binary SHA-256, images/types/methods, registration addresses. |
 | `offsets.cs` | C# `namespace MuvSdk.Offsets` with `public const int Type_Field = 0xNN`. |
 | `offsets.hpp` | C++ `namespace muvsdk::offsets` with `constexpr std::ptrdiff_t`. |
-| `schema.json` | Machine-readable: every class with image, kind, parent, fields (name/type/offset/static/const) and methods (name/return/params/rva/slot). |
+| `schema.json` | Machine-readable: every class with `name`/`fullName`/image/kind/parent, fields (name/type/offset/static/const) and methods (name/return/params/rva/slot). |
 | `dump.cs` | IL2CppDumper-style listing (RVA/offset/VA per method, offsets, enum values). |
 
 Offsets are for the **backing fields** IL2CPP stores (`<CurrentHp>k__BackingField`

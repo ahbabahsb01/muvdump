@@ -313,7 +313,11 @@ fn schema_index(root: &Json) -> HashMap<String, SchemaType> {
         return out;
     };
     for c in classes {
-        let Some(name) = c.get("name").and_then(|n| n.as_str()) else {
+        let name = c
+            .get("fullName")
+            .and_then(|n| n.as_str())
+            .or_else(|| c.get("name").and_then(|n| n.as_str()));
+        let Some(name) = name else {
             continue;
         };
         let mut fields = HashMap::new();

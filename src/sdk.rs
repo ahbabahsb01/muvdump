@@ -274,8 +274,9 @@ fn write_schema_json(
         buf.push_str("    {");
         let _ = write!(
             buf,
-            "\"name\":\"{}\",\"image\":\"{}\",\"kind\":\"{}\"",
+            "\"name\":\"{}\",\"fullName\":\"{}\",\"image\":\"{}\",\"kind\":\"{}\"",
             json_escape(&rows[ti].name),
+            json_escape(&registry.qualified_name(ti)),
             json_escape(&image),
             if rows[ti].is_enum {
                 "enum"

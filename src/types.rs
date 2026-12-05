@@ -347,6 +347,26 @@ impl<'a> TypeRegistry<'a> {
         }
     }
 
+    /// Namespace + declaring chain + short name, e.g. `A.B.Outer.Inner`. Unique
+    /// per type even for nested/duplicate short names.
+    pub fn qualified_name(&self, ti: usize) -> String {
+        let mut path = String::new();
+        let chain = self.type_chain(ti);
+        if !chain.is_empty() {
+            path.push_str(&chain.join("."));
+            path.push('.');
+        }
+        if let Some(td) = self.meta.type_defs.get(ti) {
+            let ns = self.meta.string(td.namespace_index);
+            if !ns.is_empty() {
+                path.push_str(ns);
+                path.push('.');
+            }
+        }
+        path.push_str(self.meta.type_short_name(ti));
+        path
+    }
+
     /// Outer-first chain of declaring type short names, e.g. [`Outer`, `Inner`].
     pub fn type_chain(&self, ti: usize) -> Vec<String> {
         let mut chain = Vec::new();
