@@ -390,10 +390,20 @@ pub fn write_sdk(
     meta: &Metadata,
     registry: &TypeRegistry,
     out_dir: &Path,
+    build: Option<&crate::buildinfo::BuildInfo>,
 ) -> Result<SdkStats, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let rows = collect(meta, registry);
     let mut stats = SdkStats::default();
+
+    if let Some(b) = build {
+        let path = out_dir.join("build.json");
+        std::fs::write(&path, b.to_json()).map_err(|e| format!("write {}: {e}", path.display()))?;
+        stats.files.push((
+            "build.json".into(),
+            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        ));
+    }
 
     let cs = out_dir.join("offsets.cs");
     let (tc, fc) = write_offsets_cs(meta, registry, &cs)?;

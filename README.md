@@ -1,87 +1,105 @@
 # muvdump
 
-IL2CPP auto-dumper and SDK generator for the Muv Luv Girls Garden X build
-(`global-metadata.dat` v27-31 + `GameAssembly.dll`, Unity 6000, x64).
-Pure Rust, no external crates, no .NET runtime, no Il2CppDumper.
+IL2CPP auto-dumper and SDK generator. Pure Rust, no external crates, no .NET
+runtime. Works with a `global-metadata.dat` (v27-31) + `GameAssembly.dll`
+(PE32+ / x64) pair, e.g. the Muv Luv Girls Garden X build (Unity 6000).
 
 ## Quick start
 
 ```powershell
-# build once
-.\.muvdump\build.ps1
-
-# locate the game, verify the DLL+metadata pair, write the SDK
-.\.muvdump\run.ps1                 # = muvdump auto
+.\.muvdump\build.ps1        # build once
+.\.muvdump\run.ps1          # = auto: locate, verify pair, write SDK
 ```
 
-`run.ps1` with no arguments runs `auto`: it finds the files, checks that the
-`GameAssembly.dll` and `global-metadata.dat` are from the same build, then
-writes the SDK to `out\sdk\`.
+`auto` with no arguments finds the game (standard `<name>_Data\il2cpp_data\...`
+layout or loose `GameAssembly.dll` + `global-metadata.dat`), checks the two files
+are from the same build, then writes the SDK to `out\sdk\`. The last used game
+folder is remembered in `%APPDATA%\muvdump\config.json`.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `auto` | locate (or use `--game/--meta/--asm`), verify the pair, write the SDK |
-| `sdk` | same SDK output, no auto-locate chatter |
-| `dump` | only the `dump.cs` listing |
+| `auto` | locate, verify the DLL+metadata pair, write the SDK |
+| `sdk` | write the SDK (no locate chatter) |
+| `dump` | only `dump.cs` |
 | `search <query>` | find a type / field / method with offset or RVA |
 | `info` | metadata summary |
+| `watch` | poll the game files; regenerate the SDK automatically when the game updates |
+| `diff --old <DIR> --new <DIR>` | compare two game builds |
+| `--version` | print the tool version |
 
-Options: `--game <DIR>`, `--meta <FILE>`, `--asm <FILE>`, `--out <DIR>`,
-`--no-reg` (metadata only), `--no-color`.
+Options: `--game`, `--meta`, `--asm`, `--out`, `--old`, `--new`,
+`--interval <sec>` (watch), `--once` (watch single pass), `--no-reg`, `--no-color`.
 
-Examples:
+## Auto-update / watch
 
 ```powershell
-.\.muvdump\run.ps1 search StatusView                 # offsets + method RVAs
-.\.muvdump\run.ps1 search PawnReceivedDamageEvent
-.\.muvdump\run.ps1 auto --game D:\muv-luv            # dump the installed build
-.\.muvdump\run.ps1 auto --out D:\somewhere\out
+.\.muvdump\run.ps1 watch                       # watch the remembered/auto-detected game
+.\.muvdump\run.ps1 watch --game D:\muv-luv --interval 10
+.\.muvdump\run.ps1 watch --once                # single check, good for scripts/CI
+```
+
+Each detected build is dumped to `out\sdk\<buildId>\` (offsets.cs, offsets.hpp,
+schema.json, dump.cs, build.json) and `out\sdk\CURRENT.txt` names the latest one.
+A `buildId` is `<metadataSha8>-<peTimestamp>`, so you always know which SDK
+belongs to which game build.
+
+## Diff between builds
+
+```powershell
+.\.muvdump\run.ps1 diff --old D:\muv-luv --new D:\MuvLuvDamagePlugin
+```
+
+Reports added/removed types, changed field offsets and shifted method RVAs, and
+writes a `diff-<old>_<new>.txt` report. Example (11-26 build vs 12-02 build):
+
+```
+types: 36553 -> 36560 (+311 / -302)
+field offsets changed: 167   fields +41 / -35
+method RVAs changed: 182221   methods +70 / -72
 ```
 
 ## SDK output (`out\sdk\`)
 
 | File | Contents |
 |---|---|
-| `offsets.cs` | C# `namespace MuvSdk.Offsets` with `public const int Type_Field = 0xNN` per instance field. |
+| `build.json` | build fingerprint: buildId, PE timestamp, metadata/binary SHA-256, images/types/methods, registration addresses. |
+| `offsets.cs` | C# `namespace MuvSdk.Offsets` with `public const int Type_Field = 0xNN`. |
 | `offsets.hpp` | C++ `namespace muvsdk::offsets` with `constexpr std::ptrdiff_t`. |
 | `schema.json` | Machine-readable: every class with image, kind, parent, fields (name/type/offset/static/const) and methods (name/return/params/rva/slot). |
-| `dump.cs` | IL2CppDumper-style listing (RVA/offset/VA per method, field offsets, enum values). |
+| `dump.cs` | IL2CppDumper-style listing (RVA/offset/VA per method, offsets, enum values). |
 
-Note: offsets are for the **backing fields** IL2CPP actually stores
-(`<CurrentHp>k__BackingField` = `0x10`); the property name is `CurrentHp`.
+Offsets are for the **backing fields** IL2CPP stores (`<CurrentHp>k__BackingField`
+= `0x10`); the property name is `CurrentHp`. Type identifiers are disambiguated
+by namespace + declaring chain, so the offsets files always compile.
 
 ## How it works
 
 | Stage | Implementation |
 |---|---|
-| Locate | `src/locate.rs` handles the standard `<name>_Data\il2cpp_data\...` layout and a loose `GameAssembly.dll` + `global-metadata.dat` pair, and auto-scans common roots. |
+| Locate | `src/locate.rs` (standard + loose layouts, common-root scan) + `src/config.rs` (remembered path). |
 | Metadata | `src/metadata.rs` parses the v27-31 header and every section. |
-| Pair check | `src/registrations.rs` reads `typeDefinitionsSizesCount`/`typesCount` straight from the DLL and compares with the metadata before dumping. |
+| Pair check | `src/registrations.rs` reads `typeDefinitionsSizesCount`/`typesCount` from the DLL and compares with the metadata. |
 | Binary | `src/pe.rs` maps the PE32+ image. |
-| Discovery | `src/registrations.rs` finds `Il2CppCodeRegistration` (module table signature) and `Il2CppMetadataRegistration` (twin-count signature), then decodes method pointers, types, field offsets, type sizes, generic instances. |
-| Types | `src/types.rs` decodes `Il2CppType`, renders C# names including generics, resolves field offsets and default values. |
-| SDK | `src/sdk.rs` writes the four output files. |
-| UI | `src/ui.rs` banner/steps/keys with optional ANSI color. |
+| Discovery | `src/registrations.rs` finds `Il2CppCodeRegistration` and `Il2CppMetadataRegistration` by structural signatures, then decodes methods, types, field offsets, type sizes, generic instances. |
+| Types | `src/types.rs` decodes `Il2CppType`, renders C# names incl. generics, resolves offsets and default values. |
+| SDK / build info | `src/sdk.rs`, `src/buildinfo.rs`. |
+| Diff | `src/diff.rs` compares two registries. |
+| Hashing | `src/hash.rs` (SHA-256, pure std). |
 
-## Validated on this game
+## Validated
 
-- `auto` run on the installed build (`D:\muv-luv`, 2026-11-26): metadata v31,
-  152 images, 36,553 types, 242,947 methods; pair verified.
-- `auto` run on the newer build (`GameAssembly.dll` 2026-12-02 +
-  `global-metadata.dat` 2026-12-05): 36,560 types, 242,977 methods; pair verified.
-- Field offsets match the parent project's verified table: `StatusView` `0x10`..`0x5C`,
-  `PawnView` `0x10`..`0x34`, `PawnReceivedDamageEvent` `Pawn 0x18 / HpDamageAmount 0x20`
-  / `Flags 0x28` / `SourcePawn 0x38`.
-- Method mapping reproduces the documented shared slots
-  (`PawnView.get_Id` == `StatusView.get_CurrentHp`).
-- Enum values: `Teams.Player=1/Enemy=2`, `DamageFlags None=0..LinkedDamage=128`,
-  `DamageTypes Physical=1/Energy=2`.
+- Installed build (`D:\muv-luv`, 2026-11-26): 36,553 types, 242,947 methods, pair verified.
+- Newer build (2026-12-02): 36,560 types, 242,977 methods, pair verified.
+- `StatusView` offsets `0x10`..`0x5C`, `PawnView` `0x10`..`0x34`,
+  `PawnReceivedDamageEvent` `Pawn 0x18 / HpDamageAmount 0x20 / Flags 0x28 / SourcePawn 0x38`.
+- `schema.json` parses; offsets files have no duplicate type names.
+- Diff detects shifted method RVAs (e.g. `get_CurrentHp 0x85F8D0 -> 0x8608D0`).
 
 ## Limits
 
-- Metadata v27-31 and PE32+ (x64) only.
-- Path/field offsets are backing-field based; nested generics can fall back to
-  `GenericInst<n>` for a few exotic signatures.
+- Metadata v27-31, PE32+ (x64) only.
+- Offset diff counts compiler-generated names as added/removed when their
+  indices shift between builds; use the net counts and the field/RVA sections.
 - No DummyDll export and no custom-attribute decoding.

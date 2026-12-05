@@ -1,0 +1,252 @@
+//! Compare two dumps (old vs new game build): added/removed types, changed
+//! field offsets and shifted method RVAs.
+
+use std::collections::HashMap;
+
+use crate::metadata::Metadata;
+use crate::types::TypeRegistry;
+
+#[derive(Debug, Clone)]
+pub struct FieldChange {
+    pub ty: String,
+    pub field: String,
+    pub old: u32,
+    pub new: u32,
+}
+
+pub struct DiffReport {
+    pub label_old: String,
+    pub label_new: String,
+    pub types_old: usize,
+    pub types_new: usize,
+    pub types_added: Vec<String>,
+    pub types_removed: Vec<String>,
+    pub field_changes: Vec<FieldChange>,
+    pub fields_added: usize,
+    pub fields_removed: usize,
+    pub method_rva_changes: usize,
+    pub method_rva_samples: Vec<String>,
+    pub methods_added: usize,
+    pub methods_removed: usize,
+}
+
+fn type_index_map(meta: &Metadata) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for i in 0..meta.type_defs.len() {
+        map.entry(meta.type_name(i)).or_insert(i);
+    }
+    map
+}
+
+fn field_offsets(meta: &Metadata, reg: &TypeRegistry, ti: usize) -> HashMap<String, Result<u32, ()>> {
+    let mut map = HashMap::new();
+    let td = &meta.type_defs[ti];
+    for k in 0..td.field_count as usize {
+        let fi = td.field_start as usize + k;
+        let name = meta.field_name(fi).to_string();
+        match reg.field_offset(ti, k) {
+            Some(off) => {
+                map.insert(name, Ok(off));
+            }
+            None => {
+                map.insert(name, Err(()));
+            }
+        }
+    }
+    map
+}
+
+fn method_sig(meta: &Metadata, mi: usize) -> String {
+    let md = &meta.method_defs[mi];
+    format!("{}/{}", meta.string(md.name_index), md.parameter_count)
+}
+
+fn method_rvas(meta: &Metadata, reg: &TypeRegistry, ti: usize) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let td = &meta.type_defs[ti];
+    let image = meta.image_of_type(ti);
+    for m in td.method_start..td.method_start + td.method_count as i32 {
+        let Some(md) = meta.method_defs.get(m as usize) else {
+            continue;
+        };
+        let sig = method_sig(meta, m as usize);
+        let rva = image
+            .and_then(|img| reg.regs.and_then(|r| r.method_pointer_for_token(img, md.token)))
+            .and_then(|p| reg.regs.and_then(|r| r.pe.va_to_rva(p)));
+        if let Some(rva) = rva {
+            map.insert(sig, rva);
+        }
+    }
+    map
+}
+
+pub fn diff(
+    meta_a: &Metadata,
+    reg_a: &TypeRegistry,
+    label_a: &str,
+    meta_b: &Metadata,
+    reg_b: &TypeRegistry,
+    label_b: &str,
+) -> DiffReport {
+    let map_a = type_index_map(meta_a);
+    let map_b = type_index_map(meta_b);
+
+    let mut types_added: Vec<String> = map_b
+        .keys()
+        .filter(|k| !map_a.contains_key(*k))
+        .cloned()
+        .collect();
+    let mut types_removed: Vec<String> = map_a
+        .keys()
+        .filter(|k| !map_b.contains_key(*k))
+        .cloned()
+        .collect();
+    types_added.sort();
+    types_removed.sort();
+
+    let mut field_changes = Vec::new();
+    let mut fields_added = 0usize;
+    let mut fields_removed = 0usize;
+    let mut method_rva_changes = 0usize;
+    let mut method_rva_samples = Vec::new();
+    let mut methods_added = 0usize;
+    let mut methods_removed = 0usize;
+
+    for (name, &ti_b) in &map_b {
+        let Some(&ti_a) = map_a.get(name) else {
+            continue;
+        };
+        let fa = field_offsets(meta_a, reg_a, ti_a);
+        let fb = field_offsets(meta_b, reg_b, ti_b);
+        for (field, off_b) in &fb {
+            match (fa.get(field), off_b) {
+                (Some(Ok(o_a)), Ok(o_b)) => {
+                    if o_a != o_b {
+                        field_changes.push(FieldChange {
+                            ty: name.clone(),
+                            field: field.clone(),
+                            old: *o_a,
+                            new: *o_b,
+                        });
+                    }
+                }
+                (None, _) => fields_added += 1,
+                _ => {}
+            }
+        }
+        for field in fa.keys() {
+            if !fb.contains_key(field) {
+                fields_removed += 1;
+            }
+        }
+
+        if reg_a.regs.is_some() && reg_b.regs.is_some() {
+            let ma = method_rvas(meta_a, reg_a, ti_a);
+            let mb = method_rvas(meta_b, reg_b, ti_b);
+            for (sig, rva_b) in &mb {
+                match ma.get(sig) {
+                    Some(rva_a) if rva_a != rva_b => {
+                        method_rva_changes += 1;
+                        if method_rva_samples.len() < 40 {
+                            method_rva_samples.push(format!(
+                                "{name}.{sig}: 0x{rva_a:X} -> 0x{rva_b:X}"
+                            ));
+                        }
+                    }
+                    None => methods_added += 1,
+                    _ => {}
+                }
+            }
+            for sig in ma.keys() {
+                if !mb.contains_key(sig) {
+                    methods_removed += 1;
+                }
+            }
+        }
+    }
+
+    field_changes.sort_by(|a, b| (a.ty.as_str(), a.field.as_str()).cmp(&(b.ty.as_str(), b.field.as_str())));
+
+    DiffReport {
+        label_old: label_a.to_string(),
+        label_new: label_b.to_string(),
+        types_old: meta_a.type_defs.len(),
+        types_new: meta_b.type_defs.len(),
+        types_added,
+        types_removed,
+        field_changes,
+        fields_added,
+        fields_removed,
+        method_rva_changes,
+        method_rva_samples,
+        methods_added,
+        methods_removed,
+    }
+}
+
+impl DiffReport {
+    pub fn render(&self, max_rows: usize) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        let _ = writeln!(s, "diff {}\n  -> {}", self.label_old, self.label_new);
+        let _ = writeln!(
+            s,
+            "types: {} -> {} (+{} / -{})",
+            self.types_old,
+            self.types_new,
+            self.types_added.len(),
+            self.types_removed.len()
+        );
+        let _ = writeln!(
+            s,
+            "field offsets changed: {}   fields +{} / -{}",
+            self.field_changes.len(),
+            self.fields_added,
+            self.fields_removed
+        );
+        let _ = writeln!(
+            s,
+            "method RVAs changed: {}   methods +{} / -{}",
+            self.method_rva_changes, self.methods_added, self.methods_removed
+        );
+
+        if !self.types_added.is_empty() {
+            let _ = writeln!(s, "\n[+] types added ({}):", self.types_added.len());
+            for t in self.types_added.iter().take(max_rows) {
+                let _ = writeln!(s, "    + {t}");
+            }
+        }
+        if !self.types_removed.is_empty() {
+            let _ = writeln!(s, "\n[-] types removed ({}):", self.types_removed.len());
+            for t in self.types_removed.iter().take(max_rows) {
+                let _ = writeln!(s, "    - {t}");
+            }
+        }
+        if !self.field_changes.is_empty() {
+            let _ = writeln!(
+                s,
+                "\n[~] field offsets changed ({}):",
+                self.field_changes.len()
+            );
+            for c in self.field_changes.iter().take(max_rows) {
+                let _ = writeln!(
+                    s,
+                    "    {}.{}: 0x{:X} -> 0x{:X}",
+                    c.ty, c.field, c.old, c.new
+                );
+            }
+        }
+        if !self.method_rva_samples.is_empty() {
+            let _ = writeln!(
+                s,
+                "\n[~] method RVA shifts (showing {} of {}):",
+                self.method_rva_samples.len().min(max_rows),
+                self.method_rva_changes
+            );
+            for m in self.method_rva_samples.iter().take(max_rows) {
+                let _ = writeln!(s, "    {m}");
+            }
+        }
+        s
+    }
+}

@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
 
+use muvdump::buildinfo::{self, BuildInfo};
+use muvdump::config;
+use muvdump::diff;
 use muvdump::locate;
 use muvdump::metadata::Metadata;
 use muvdump::output::{dump_cs, search, summary};
@@ -10,20 +14,27 @@ use muvdump::sdk;
 use muvdump::types::TypeRegistry;
 use muvdump::ui;
 
-const USAGE: &str = r#"muvdump - IL2CPP auto-dumper and SDK generator (Muv Luv Girls Garden X)
+const USAGE: &str = r#"muvdump - IL2CPP auto-dumper and SDK generator
 
 USAGE:
-  muvdump auto    [options]            locate files, verify DLL+metadata pair, dump + SDK
+  muvdump auto    [options]            locate, verify pair, dump + SDK
   muvdump sdk     [options]            write SDK (offsets.cs, offsets.hpp, schema.json, dump.cs)
   muvdump dump    [options]            write only the dump.cs listing
-  muvdump search  <query> [options]    find a type/field/method with its offset
+  muvdump search  <query> [options]    find a type/field/method with offset or RVA
   muvdump info    [options]            metadata summary
+  muvdump watch   [options]            watch the game files; auto-regenerate on change
+  muvdump diff    --old <DIR> --new <DIR>   compare two game builds
+  muvdump --version
 
 OPTIONS:
-  --game <DIR>     game folder (with <name>_Data\il2cpp_data\... or loose files)
+  --game <DIR>     game folder (standard <name>_Data layout or loose files)
   --meta <FILE>    explicit global-metadata.dat
   --asm  <FILE>    explicit GameAssembly.dll
   --out  <DIR>     output folder (default: out)
+  --old <DIR>      diff: old game folder
+  --new <DIR>      diff: new game folder
+  --interval <SEC> watch: poll interval in seconds (default 5)
+  --once           watch: run one pass then exit
   --no-reg         metadata only (skip binary, no offsets/RVAs)
   --no-color       disable colored output
 
@@ -37,6 +48,10 @@ struct Opts {
     meta: Option<PathBuf>,
     asm: Option<PathBuf>,
     out: PathBuf,
+    old: Option<PathBuf>,
+    new: Option<PathBuf>,
+    interval: u64,
+    once: bool,
     no_reg: bool,
     query: Vec<String>,
 }
@@ -44,6 +59,7 @@ struct Opts {
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         out: PathBuf::from("out"),
+        interval: 5,
         ..Default::default()
     };
     let mut i = 0;
@@ -74,8 +90,29 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 i += 1;
                 o.out = PathBuf::from(args.get(i).ok_or("--out needs a value")?);
             }
+            "--old" => {
+                i += 1;
+                o.old = Some(PathBuf::from(args.get(i).ok_or("--old needs a value")?));
+            }
+            "--new" => {
+                i += 1;
+                o.new = Some(PathBuf::from(args.get(i).ok_or("--new needs a value")?));
+            }
+            "--interval" => {
+                i += 1;
+                o.interval = args
+                    .get(i)
+                    .ok_or("--interval needs a value")?
+                    .parse()
+                    .map_err(|_| "--interval must be a number of seconds")?;
+            }
+            "--once" => o.once = true,
             "--no-reg" => o.no_reg = true,
             "--no-color" => {}
+            "-V" | "--version" => {
+                println!("muvdump {}", buildinfo::TOOL_VERSION);
+                std::process::exit(0);
+            }
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
             other => o.query.push(other.to_string()),
@@ -101,7 +138,12 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(opts) {
+    let result = match opts.cmd.as_str() {
+        "watch" => run_watch(opts),
+        "diff" => run_diff(opts),
+        _ => run_once(opts),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("\n{} {}", ui::red("error:"), e);
@@ -110,23 +152,31 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(opts: Opts) -> Result<(), String> {
+fn resolve_paths(opts: &Opts) -> Result<locate::Paths, String> {
+    let game = opts.game.clone().or_else(config::last_game);
+    let paths = locate::resolve_explicit(game.as_deref(), opts.meta.as_deref(), opts.asm.as_deref())
+        .ok_or("could not find global-metadata.dat + GameAssembly.dll; pass --game/--meta/--asm")?;
+    if !paths.root.as_os_str().is_empty() {
+        let _ = config::save_last_game(&paths.root);
+    }
+    Ok(paths)
+}
+
+fn load_registrations(asm: &Path, meta: &Metadata) -> Result<Registrations, String> {
+    let pe = PeImage::load(asm)?;
+    Registrations::discover(&pe, meta).map_err(|e| format!("registration discovery failed: {e}"))
+}
+
+fn run_once(opts: Opts) -> Result<(), String> {
     let timer = ui::Timer::start();
     ui::banner("muvdump - IL2CPP auto-dumper / SDK generator");
     ui::flush();
 
-    // ---- locate ----
     ui::step("locating game files");
-    let paths = locate::resolve_explicit(
-        opts.game.as_deref(),
-        opts.meta.as_deref(),
-        opts.asm.as_deref(),
-    )
-    .ok_or("could not find global-metadata.dat + GameAssembly.dll; pass --game/--meta/--asm")?;
+    let paths = resolve_paths(&opts)?;
     ui::kv("metadata", &paths.meta.display().to_string());
     ui::kv("binary", &paths.asm.display().to_string());
 
-    // ---- metadata ----
     ui::step("parsing metadata");
     let meta = Metadata::load(&paths.meta)?;
     ui::ok(format!(
@@ -147,7 +197,7 @@ fn run(opts: Opts) -> Result<(), String> {
             let regs = if opts.no_reg {
                 None
             } else {
-                Some(load_registrations(&paths.asm, Some(&meta))?)
+                Some(load_registrations(&paths.asm, &meta)?)
             };
             let registry = TypeRegistry::build(&meta, regs.as_ref());
             return search(&meta, &registry, &opts.query.join(" "));
@@ -156,14 +206,12 @@ fn run(opts: Opts) -> Result<(), String> {
         other => return Err(format!("unknown command '{other}'")),
     }
 
-    // ---- binary + verification ----
-    let mut registry_holder: Option<Registrations> = None;
+    let mut regs_holder: Option<Registrations> = None;
     if !opts.no_reg {
         ui::step("verifying DLL + metadata pair");
         let pe = PeImage::load(&paths.asm)?;
         ui::kv("image base", &format!("{:#x}", pe.image_base));
         if let Some(cr) = probe_code_registration(&pe) {
-            ui::kv("code registration", &format!("{:#x}", cr.0));
             ui::kv("modules", &cr.1.to_string());
             if cr.1 != meta.image_defs.len() {
                 ui::warn(format!(
@@ -174,7 +222,6 @@ fn run(opts: Opts) -> Result<(), String> {
             }
         }
         if let Some(mc) = probe_metadata_counts(&pe) {
-            ui::kv("metadata registration", &format!("{:#x}", mc.metadata_registration_va));
             let same = mc.type_definitions == meta.type_defs.len() as u64;
             ui::kv(
                 "type defs (dll/meta)",
@@ -183,26 +230,34 @@ fn run(opts: Opts) -> Result<(), String> {
             if same {
                 ui::ok("DLL and metadata come from the same build");
             } else {
-                ui::warn(
-                    "DLL and metadata do NOT match - wrong GameAssembly.dll for this global-metadata.dat",
-                );
+                ui::warn("DLL and metadata do NOT match - wrong game build pair");
             }
         }
 
         ui::step("discovering registrations");
-        let regs = Registrations::discover(&pe, &meta)
-            .map_err(|e| format!("registration discovery failed: {e}"))?;
+        let regs = load_registrations(&paths.asm, &meta)?;
         ui::kv("code registration", &format!("{:#x}", regs.code_registration_va));
-        ui::kv("metadata registration", &format!("{:#x}", regs.metadata_registration_va));
+        ui::kv(
+            "metadata registration",
+            &format!("{:#x}", regs.metadata_registration_va),
+        );
         ui::kv("method pointers", &regs.method_pointers.len().to_string());
-        registry_holder = Some(regs);
+        regs_holder = Some(regs);
     } else {
         ui::warn("running without binary (--no-reg): no offsets or RVAs");
     }
 
-    let registry = TypeRegistry::build(&meta, registry_holder.as_ref());
+    let registry = TypeRegistry::build(&meta, regs_holder.as_ref());
+    let build = if regs_holder.is_some() {
+        Some(buildinfo::compute(&meta, &paths.meta, &paths.asm, regs_holder.as_ref())?)
+    } else {
+        None
+    };
+    if let Some(b) = &build {
+        ui::kv("build id", &b.build_id);
+        ui::kv("build time", buildinfo::timestamp_utc(b.pe_timestamp));
+    }
 
-    // ---- output ----
     match opts.cmd.as_str() {
         "dump" => {
             ui::step("writing dump.cs");
@@ -214,7 +269,7 @@ fn run(opts: Opts) -> Result<(), String> {
         "sdk" | "auto" => {
             let sdk_dir = opts.out.join("sdk");
             ui::step("writing SDK");
-            let stats = sdk::write_sdk(&meta, &registry, &sdk_dir)?;
+            let stats = sdk::write_sdk(&meta, &registry, &sdk_dir, build.as_ref())?;
             ui::ok(format!(
                 "{} field offsets across {} types, {} methods",
                 stats.field_offsets, stats.con_types, stats.methods
@@ -222,14 +277,14 @@ fn run(opts: Opts) -> Result<(), String> {
             println!();
             println!("  {}", ui::bold(&format!("output: {}", sdk_dir.display())));
             for (name, bytes) in &stats.files {
-                ui::kv(name, &format!("{} bytes", bytes));
+                ui::kv(name, &format!("{bytes} bytes"));
             }
         }
         _ => unreachable!(),
     }
 
     println!();
-    ui::kv("done in", &timer.elapsed());
+    ui::kv("done in", timer.elapsed());
     Ok(())
 }
 
@@ -237,11 +292,116 @@ fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
-fn load_registrations(asm: &Path, meta: Option<&Metadata>) -> Result<Registrations, String> {
-    let pe = PeImage::load(asm)?;
-    match meta {
-        Some(m) => Registrations::discover(&pe, m)
-            .map_err(|e| format!("registration discovery failed: {e}")),
-        None => Err("metadata required for registration discovery".into()),
+fn quick_fingerprint(paths: &locate::Paths) -> (u64, Option<SystemTime>, u64, Option<SystemTime>) {
+    let meta = std::fs::metadata(&paths.meta).ok();
+    let asm = std::fs::metadata(&paths.asm).ok();
+    (
+        meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        meta.and_then(|m| m.modified().ok()),
+        asm.as_ref().map(|m| m.len()).unwrap_or(0),
+        asm.and_then(|m| m.modified().ok()),
+    )
+}
+
+fn watch_pass(paths: &locate::Paths, out: &Path) -> Result<BuildInfo, String> {
+    let meta = Metadata::load(&paths.meta)?;
+    let regs = load_registrations(&paths.asm, &meta)?;
+    let registry = TypeRegistry::build(&meta, Some(&regs));
+    let build = buildinfo::compute(&meta, &paths.meta, &paths.asm, Some(&regs))?;
+    let sdk_dir = out.join("sdk").join(&build.build_id);
+    let stats = sdk::write_sdk(&meta, &registry, &sdk_dir, Some(&build))?;
+    let current = out.join("sdk").join("CURRENT.txt");
+    let _ = std::fs::create_dir_all(out.join("sdk"));
+    let _ = std::fs::write(
+        &current,
+        format!(
+            "{}\n{}\n{}\n",
+            build.build_id,
+            buildinfo::summary_line(&build),
+            sdk_dir.display()
+        ),
+    );
+    let _ = stats;
+    Ok(build)
+}
+
+fn run_watch(opts: Opts) -> Result<(), String> {
+    ui::banner("muvdump - watch mode");
+    let paths = resolve_paths(&opts)?;
+    ui::kv("metadata", &paths.meta.display().to_string());
+    ui::kv("binary", &paths.asm.display().to_string());
+    ui::kv("interval", &format!("{}s", opts.interval));
+    if opts.once {
+        ui::kv("mode", "single pass (--once)");
     }
+
+    let mut last: Option<(u64, Option<SystemTime>, u64, Option<SystemTime>)> = None;
+    let mut first = true;
+    loop {
+        let fp = quick_fingerprint(&paths);
+        if first || Some(fp) != last {
+            let stamp = buildinfo::timestamp_utc(
+                std::time::SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(0),
+            );
+            ui::step(format!("[{stamp}] change detected, regenerating"));
+            match watch_pass(&paths, &opts.out) {
+                Ok(b) => ui::ok(buildinfo::summary_line(&b)),
+                Err(e) => ui::fail(format!("regenerate failed: {e}")),
+            }
+            last = Some(fp);
+            first = false;
+        } else {
+            ui::info("waiting for change");
+        }
+        if opts.once {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(opts.interval.max(1)));
+    }
+    Ok(())
+}
+
+fn run_diff(opts: Opts) -> Result<(), String> {
+    ui::banner("muvdump - build diff");
+    let old_dir = opts.old.as_deref().ok_or("diff needs --old <DIR>")?;
+    let new_dir = opts.new.as_deref().ok_or("diff needs --new <DIR>")?;
+    let a = locate::resolve(old_dir).ok_or_else(|| format!("no game files in {}", old_dir.display()))?;
+    let b = locate::resolve(new_dir).ok_or_else(|| format!("no game files in {}", new_dir.display()))?;
+
+    ui::step("loading old build");
+    let meta_a = Metadata::load(&a.meta)?;
+    let regs_a = load_registrations(&a.asm, &meta_a)?;
+    let reg_a = TypeRegistry::build(&meta_a, Some(&regs_a));
+    let build_a = buildinfo::compute(&meta_a, &a.meta, &a.asm, Some(&regs_a))?;
+    ui::ok(buildinfo::summary_line(&build_a));
+
+    ui::step("loading new build");
+    let meta_b = Metadata::load(&b.meta)?;
+    let regs_b = load_registrations(&b.asm, &meta_b)?;
+    let reg_b = TypeRegistry::build(&meta_b, Some(&regs_b));
+    let build_b = buildinfo::compute(&meta_b, &b.meta, &b.asm, Some(&regs_b))?;
+    ui::ok(buildinfo::summary_line(&build_b));
+
+    ui::step("diffing");
+    let report = diff::diff(
+        &meta_a,
+        &reg_a,
+        &build_a.build_id,
+        &meta_b,
+        &reg_b,
+        &build_b.build_id,
+    );
+    let text = report.render(100);
+    print!("\n{text}");
+
+    std::fs::create_dir_all(&opts.out).map_err(|e| format!("create out dir: {e}"))?;
+    let path = opts
+        .out
+        .join(format!("diff-{}_{}.txt", build_a.build_id, build_b.build_id));
+    std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    ui::ok(format!("report: {}", path.display()));
+    Ok(())
 }

@@ -1,8 +1,8 @@
 [package]
 name = "muvdump"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Pure-Rust IL2CPP dumper (metadata + PE registration discovery + dump.cs-style output) for the Muv Luv Girls Garden X build."
+description = "Pure-Rust IL2CPP auto-dumper and SDK generator: locate, verify DLL+metadata pair, watch for game updates, diff builds, and emit offsets.cs / offsets.hpp / schema.json / dump.cs."
 
 [dependencies]
 
